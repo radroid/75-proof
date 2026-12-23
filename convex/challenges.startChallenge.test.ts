@@ -194,8 +194,9 @@ describe("backfillStandardHabitsIfEmpty", () => {
       return cid;
     });
 
+    const asOwner = t.withIdentity({ subject: "clerk_start" });
     // Completion map BEFORE migration (legacy path reads allRequirementsMet).
-    const before = await t.query(api.challenges.getDayCompletionMap, {
+    const before = await asOwner.query(api.challenges.getDayCompletionMap, {
       challengeId,
     });
     expect(before[1]).toBe(true);
@@ -210,7 +211,7 @@ describe("backfillStandardHabitsIfEmpty", () => {
 
     // Completion map AFTER migration (new path reads habitEntries) is identical
     // — the streak is preserved.
-    const after = await t.query(api.challenges.getDayCompletionMap, {
+    const after = await asOwner.query(api.challenges.getDayCompletionMap, {
       challengeId,
     });
     expect(after[1]).toBe(true);

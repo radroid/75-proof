@@ -320,11 +320,8 @@ export const acceptFriendRequest = mutation({
     const user = await getAuthenticatedUser(ctx);
     const friendship = await ctx.db.get(args.friendshipId);
 
-    if (!friendship) {
+    if (friendship?.friendId !== user._id) {
       throw new Error("Friend request not found");
-    }
-    if (friendship.friendId !== user._id) {
-      throw new Error("Not authorized to accept this request");
     }
     if (friendship.status !== "pending") {
       throw new Error("Friend request is not pending");
@@ -340,12 +337,12 @@ export const declineFriendRequest = mutation({
     const user = await getAuthenticatedUser(ctx);
     const friendship = await ctx.db.get(args.friendshipId);
 
-    if (!friendship) {
+    // Either party may cancel or decline. A block is not a request, and only
+    // the person who made it can lift it (unblockUser).
+    const isParty =
+      friendship?.friendId === user._id || friendship?.userId === user._id;
+    if (!friendship || !isParty || friendship.status === "blocked") {
       throw new Error("Friend request not found");
-    }
-    // Allow either party to cancel/decline
-    if (friendship.friendId !== user._id && friendship.userId !== user._id) {
-      throw new Error("Not authorized");
     }
 
     // Delete the row so re-requests work
@@ -359,7 +356,8 @@ export const removeFriend = mutation({
     const user = await getAuthenticatedUser(ctx);
 
     const friendship = await findFriendship(ctx, user._id, args.friendId);
-    if (friendship) {
+    // Leave blocks alone, or a blocked person could lift the block on them.
+    if (friendship && friendship.status !== "blocked") {
       await ctx.db.delete(friendship._id);
     }
   },
@@ -374,9 +372,12 @@ export const blockUser = mutation({
       throw new Error("Cannot block yourself");
     }
 
-    // Remove any existing friendship in either direction
+    // Remove any existing friendship in either direction, but keep their block
+    // on the caller if there is one: it isn't the caller's to lift.
     const existing = await findFriendship(ctx, user._id, args.targetUserId);
-    if (existing) {
+    const isTheirBlock =
+      existing?.status === "blocked" && existing.userId !== user._id;
+    if (existing && !isTheirBlock) {
       await ctx.db.delete(existing._id);
     }
 

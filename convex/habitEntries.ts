@@ -5,6 +5,7 @@ import {
   computeDayNumber,
   isDayEditable,
 } from "./lib/dayCalculation";
+import { ownChallenge, requireOwnChallenge, requireOwnHabit } from "./lib/access";
 
 export const getEntriesForDay = query({
   args: {
@@ -12,6 +13,7 @@ export const getEntriesForDay = query({
     dayNumber: v.number(),
   },
   handler: async (ctx, args) => {
+    if (!(await ownChallenge(ctx, args.challengeId))) return [];
     return await ctx.db
       .query("habitEntries")
       .withIndex("by_challenge_day", (q) =>
@@ -24,6 +26,7 @@ export const getEntriesForDay = query({
 export const getAllEntriesForChallenge = query({
   args: { challengeId: v.id("challenges") },
   handler: async (ctx, args) => {
+    if (!(await ownChallenge(ctx, args.challengeId))) return [];
     return await ctx.db
       .query("habitEntries")
       .withIndex("by_challenge_day", (q) => q.eq("challengeId", args.challengeId))
@@ -41,10 +44,20 @@ export const toggleTaskEntry = mutation({
     userTimezone: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    const { user, challenge } = await requireOwnChallenge(
+      ctx,
+      args.challengeId,
+      args.userId,
+    );
+    await requireOwnHabit(
+      ctx,
+      user,
+      args.habitDefinitionId,
+      args.challengeId,
+    );
+
     // Validate edit window
     if (args.userTimezone) {
-      const challenge = await ctx.db.get(args.challengeId);
-      if (!challenge) throw new Error("Challenge not found");
       const todayStr = getTodayInTimezone(args.userTimezone);
       const todayDay = computeDayNumber(challenge.startDate, todayStr);
       if (!isDayEditable(args.dayNumber, todayDay)) {
@@ -70,7 +83,7 @@ export const toggleTaskEntry = mutation({
       return await ctx.db.insert("habitEntries", {
         habitDefinitionId: args.habitDefinitionId,
         challengeId: args.challengeId,
-        userId: args.userId,
+        userId: user._id,
         dayNumber: args.dayNumber,
         date: args.date,
         completed: true,
@@ -90,10 +103,20 @@ export const updateCounterEntry = mutation({
     userTimezone: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    const { user, challenge } = await requireOwnChallenge(
+      ctx,
+      args.challengeId,
+      args.userId,
+    );
+    const habitDef = await requireOwnHabit(
+      ctx,
+      user,
+      args.habitDefinitionId,
+      args.challengeId,
+    );
+
     // Validate edit window
     if (args.userTimezone) {
-      const challenge = await ctx.db.get(args.challengeId);
-      if (!challenge) throw new Error("Challenge not found");
       const todayStr = getTodayInTimezone(args.userTimezone);
       const todayDay = computeDayNumber(challenge.startDate, todayStr);
       if (!isDayEditable(args.dayNumber, todayDay)) {
@@ -103,10 +126,6 @@ export const updateCounterEntry = mutation({
         });
       }
     }
-
-    // Get the habit definition to check target
-    const habitDef = await ctx.db.get(args.habitDefinitionId);
-    if (!habitDef) throw new Error("Habit definition not found");
 
     const completed = habitDef.target ? args.value >= habitDef.target : false;
 
@@ -124,7 +143,7 @@ export const updateCounterEntry = mutation({
       return await ctx.db.insert("habitEntries", {
         habitDefinitionId: args.habitDefinitionId,
         challengeId: args.challengeId,
-        userId: args.userId,
+        userId: user._id,
         dayNumber: args.dayNumber,
         date: args.date,
         value: args.value,
@@ -140,20 +159,7 @@ export const markDayComplete = mutation({
     dayNumber: v.number(),
   },
   handler: async (ctx, args) => {
-    // Verify the challenge belongs to the caller
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) throw new Error("Not authenticated");
-
-    const user = await ctx.db
-      .query("users")
-      .withIndex("by_clerk_id", (q) => q.eq("clerkId", identity.subject))
-      .unique();
-    if (!user) throw new Error("User not found");
-
-    const challenge = await ctx.db.get(args.challengeId);
-    if (!challenge || challenge.userId !== user._id) {
-      throw new Error("Challenge not found");
-    }
+    const { user, challenge } = await requireOwnChallenge(ctx, args.challengeId);
 
     // Verify all hard habits are complete
     const habits = await ctx.db
@@ -217,6 +223,8 @@ export const checkDayComplete = query({
     dayNumber: v.number(),
   },
   handler: async (ctx, args) => {
+    if (!(await ownChallenge(ctx, args.challengeId))) return false;
+
     // Get all active hard habit definitions
     const habits = await ctx.db
       .query("habitDefinitions")

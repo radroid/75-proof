@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { mutation, query, MutationCtx } from "./_generated/server";
 import { Doc, Id } from "./_generated/dataModel";
 import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
+import { requireOwnHabit } from "./lib/access";
 
 /**
  * After-work Plan backend. The Plan page is a *scheduling overlay*: these
@@ -165,6 +166,11 @@ export const replacePlannedBlocks = mutation({
   },
   handler: async (ctx, args) => {
     const user = await getAuthenticatedUser(ctx);
+    for (const b of args.blocks) {
+      if (b.habitDefinitionId) {
+        await requireOwnHabit(ctx, user, b.habitDefinitionId);
+      }
+    }
     const plan = await getOrCreatePlan(ctx, user, args);
 
     // Delete existing blocks for the day.
@@ -205,6 +211,9 @@ export const addBlock = mutation({
   },
   handler: async (ctx, args) => {
     const user = await getAuthenticatedUser(ctx);
+    if (args.block.habitDefinitionId) {
+      await requireOwnHabit(ctx, user, args.block.habitDefinitionId);
+    }
     const plan = await getOrCreatePlan(ctx, user, args);
     const id = await ctx.db.insert("planBlocks", {
       userId: user._id,
@@ -293,19 +302,6 @@ export const setBlockReminder = mutation({
   },
 });
 
-/** Verify a habit definition belongs to the caller. */
-async function ownedHabit(
-  ctx: MutationCtx,
-  user: Doc<"users">,
-  habitDefinitionId: Id<"habitDefinitions">,
-): Promise<Doc<"habitDefinitions">> {
-  const habit = await ctx.db.get(habitDefinitionId);
-  if (!habit || habit.userId !== user._id) {
-    throw new Error("Habit not found");
-  }
-  return habit;
-}
-
 /** Persist a habit's timeline/anytime placement (move between rail and tray). */
 export const setHabitPlacement = mutation({
   args: {
@@ -314,7 +310,7 @@ export const setHabitPlacement = mutation({
   },
   handler: async (ctx, args) => {
     const user = await getAuthenticatedUser(ctx);
-    await ownedHabit(ctx, user, args.habitDefinitionId);
+    await requireOwnHabit(ctx, user, args.habitDefinitionId);
     await ctx.db.patch(args.habitDefinitionId, {
       defaultPlacement: args.placement,
     });
@@ -330,7 +326,7 @@ export const setHabitDuration = mutation({
   },
   handler: async (ctx, args) => {
     const user = await getAuthenticatedUser(ctx);
-    await ownedHabit(ctx, user, args.habitDefinitionId);
+    await requireOwnHabit(ctx, user, args.habitDefinitionId);
     await ctx.db.patch(args.habitDefinitionId, {
       estimatedMinutes: Math.max(5, Math.min(240, Math.round(args.estimatedMinutes))),
     });

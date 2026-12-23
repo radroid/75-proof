@@ -253,7 +253,9 @@ export default defineSchema({
     .index("by_challenge", ["challengeId"])
     .index("by_user", ["userId"])
     .index("by_challenge_day", ["challengeId", "dayNumber"])
-    .index("by_date", ["userId", "date"]),
+    .index("by_date", ["userId", "date"])
+    .index("by_progress_photo", ["progressPhotoId"])
+    .index("by_progress_photo_thumb", ["progressPhotoThumbId"]),
 
   // Friend relationships
   friendships: defineTable({

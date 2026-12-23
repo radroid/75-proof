@@ -12,6 +12,7 @@ import {
 } from "./lib/dayCalculation";
 import { STANDARD_HABITS } from "./lib/standardHabits";
 import { getAuthenticatedUser } from "./lib/auth";
+import { ownChallenge, ownUser, requireOwnChallenge } from "./lib/access";
 
 // The default routine slug the quick-start modal commits (mirrors
 // DEFAULT_TEMPLATE_SLUG in lib/routine-templates — its habit set is exactly
@@ -99,9 +100,11 @@ async function isDayCompleteForChallenge(
 export const getActiveChallenge = query({
   args: { userId: v.id("users") },
   handler: async (ctx, args) => {
+    const user = await ownUser(ctx, args.userId);
+    if (!user) return null;
     return await ctx.db
       .query("challenges")
-      .withIndex("by_user", (q) => q.eq("userId", args.userId))
+      .withIndex("by_user", (q) => q.eq("userId", user._id))
       .filter((q) => q.eq(q.field("status"), "active"))
       .unique();
   },
@@ -110,16 +113,18 @@ export const getActiveChallenge = query({
 export const getChallenge = query({
   args: { challengeId: v.id("challenges") },
   handler: async (ctx, args) => {
-    return await ctx.db.get(args.challengeId);
+    return await ownChallenge(ctx, args.challengeId);
   },
 });
 
 export const getUserChallenges = query({
   args: { userId: v.id("users") },
   handler: async (ctx, args) => {
+    const user = await ownUser(ctx, args.userId);
+    if (!user) return [];
     return await ctx.db
       .query("challenges")
-      .withIndex("by_user", (q) => q.eq("userId", args.userId))
+      .withIndex("by_user", (q) => q.eq("userId", user._id))
       .collect();
   },
 });
@@ -130,7 +135,7 @@ export const getUserChallenges = query({
 export const getDayCompletionMap = query({
   args: { challengeId: v.id("challenges") },
   handler: async (ctx, args) => {
-    const challenge = await ctx.db.get(args.challengeId);
+    const challenge = await ownChallenge(ctx, args.challengeId);
     if (!challenge) return {} as Record<number, boolean>;
 
     const habitDefs = await ctx.db
@@ -322,10 +327,7 @@ export const backfillStandardHabitsIfEmpty = internalMutation({
 export const advanceDay = mutation({
   args: { challengeId: v.id("challenges") },
   handler: async (ctx, args) => {
-    const challenge = await ctx.db.get(args.challengeId);
-    if (!challenge) {
-      throw new Error("Challenge not found");
-    }
+    const { user, challenge } = await requireOwnChallenge(ctx, args.challengeId);
 
     if (challenge.status !== "active") {
       throw new Error("Challenge is not active");
@@ -342,8 +344,7 @@ export const advanceDay = mutation({
       });
 
       // Update longest streak on user record
-      const user = await ctx.db.get(challenge.userId);
-      const currentLongest = user?.longestStreak ?? 0;
+      const currentLongest = user.longestStreak ?? 0;
       if (daysTotal > currentLongest) {
         await ctx.db.patch(challenge.userId, { longestStreak: daysTotal });
       }
@@ -386,6 +387,7 @@ export const failChallenge = mutation({
     failedOnDay: v.number(),
   },
   handler: async (ctx, args) => {
+    await requireOwnChallenge(ctx, args.challengeId);
     await failChallengeInternal(ctx, args.challengeId, args.failedOnDay);
   },
 });
@@ -447,7 +449,9 @@ export const checkChallengeStatus = mutation({
     userTimezone: v.string(),
   },
   handler: async (ctx, args) => {
-    const challenge = await ctx.db.get(args.challengeId);
+    // Answers rather than throws for someone else's challenge: open screens
+    // call this on load and already handle "not_found".
+    const challenge = await ownChallenge(ctx, args.challengeId);
     if (!challenge || challenge.status !== "active") {
       return { status: challenge?.status ?? "not_found" } as const;
     }
@@ -798,7 +802,7 @@ export const getEditableWindow = query({
     userTimezone: v.string(),
   },
   handler: async (ctx, args) => {
-    const challenge = await ctx.db.get(args.challengeId);
+    const challenge = await ownChallenge(ctx, args.challengeId);
     if (!challenge) return [];
 
     const todayStr = getTodayInTimezone(args.userTimezone);
@@ -810,7 +814,7 @@ export const getEditableWindow = query({
 export const getLifetimeStats = query({
   args: { userId: v.id("users") },
   handler: async (ctx, args) => {
-    const user = await ctx.db.get(args.userId);
+    const user = await ownUser(ctx, args.userId);
     if (!user) {
       return { lifetimeRestartCount: 0, longestStreak: 0, currentStreak: 0, attemptNumber: 1 };
     }
@@ -822,7 +826,7 @@ export const getLifetimeStats = query({
     // Compute current streak from active challenge
     let currentStreak = 0;
     if (user.currentChallengeId) {
-      const challenge = await ctx.db.get(user.currentChallengeId);
+      const challenge = await ownChallenge(ctx, user.currentChallengeId);
       if (challenge && challenge.status === "active") {
         // Check if challenge uses the new habit system
         const habitDefs = await ctx.db
@@ -881,8 +885,7 @@ export const resetAndReOnboard = mutation({
     failedOnDay: v.number(),
   },
   handler: async (ctx, args) => {
-    const challenge = await ctx.db.get(args.challengeId);
-    if (!challenge) throw new Error("Challenge not found");
+    const { challenge } = await requireOwnChallenge(ctx, args.challengeId);
 
     // Fail the current challenge (preserves lifetimeRestartCount, longestStreak, history)
     await failChallengeInternal(ctx, args.challengeId, args.failedOnDay);
@@ -994,6 +997,7 @@ export const updateVisibility = mutation({
     ),
   },
   handler: async (ctx, args) => {
+    await requireOwnChallenge(ctx, args.challengeId);
     await ctx.db.patch(args.challengeId, {
       visibility: args.visibility,
     });
@@ -1010,16 +1014,7 @@ export const updateChallengeDuration = mutation({
     newDaysTotal: v.number(),
   },
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) throw new Error("Not authenticated");
-
-    const challenge = await ctx.db.get(args.challengeId);
-    if (!challenge) throw new Error("Challenge not found");
-
-    const user = await ctx.db.get(challenge.userId);
-    if (!user || user.clerkId !== identity.subject) {
-      throw new Error("Not authorized");
-    }
+    const { user, challenge } = await requireOwnChallenge(ctx, args.challengeId);
 
     if (challenge.isHabitTracker) {
       throw new Error("Habit-tracker mode has no duration to extend");
@@ -1080,16 +1075,7 @@ export const updateChallengeDuration = mutation({
 export const startNewChallengeAfterCompletion = mutation({
   args: { challengeId: v.id("challenges") },
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) throw new Error("Not authenticated");
-
-    const challenge = await ctx.db.get(args.challengeId);
-    if (!challenge) throw new Error("Challenge not found");
-
-    const user = await ctx.db.get(challenge.userId);
-    if (!user || user.clerkId !== identity.subject) {
-      throw new Error("Not authorized");
-    }
+    const { challenge } = await requireOwnChallenge(ctx, args.challengeId);
     if (challenge.status !== "completed") {
       throw new Error("Challenge is not completed");
     }
@@ -1112,16 +1098,7 @@ export const convertToHabitTracker = mutation({
     challengeId: v.id("challenges"),
   },
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) throw new Error("Not authenticated");
-
-    const challenge = await ctx.db.get(args.challengeId);
-    if (!challenge) throw new Error("Challenge not found");
-
-    const user = await ctx.db.get(challenge.userId);
-    if (!user || user.clerkId !== identity.subject) {
-      throw new Error("Not authorized");
-    }
+    const { user, challenge } = await requireOwnChallenge(ctx, args.challengeId);
 
     if (challenge.isHabitTracker) {
       // Already a habit tracker — no-op.

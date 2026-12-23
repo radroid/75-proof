@@ -2,31 +2,9 @@ import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
-import { Id } from "./_generated/dataModel";
+import { areFriends } from "./lib/access";
 
 const RATE_LIMIT_HOURS = 20;
-
-async function areFriends(
-  ctx: any,
-  userA: Id<"users">,
-  userB: Id<"users">
-): Promise<boolean> {
-  const ab = await ctx.db
-    .query("friendships")
-    .withIndex("by_user_friend", (q: any) =>
-      q.eq("userId", userA).eq("friendId", userB)
-    )
-    .unique();
-  if (ab?.status === "accepted") return true;
-
-  const ba = await ctx.db
-    .query("friendships")
-    .withIndex("by_user_friend", (q: any) =>
-      q.eq("userId", userB).eq("friendId", userA)
-    )
-    .unique();
-  return ba?.status === "accepted";
-}
 
 export const sendNudge = mutation({
   args: { toUserId: v.id("users") },

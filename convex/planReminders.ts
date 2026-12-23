@@ -104,6 +104,9 @@ export const findDueBlockReminders = internalQuery({
         }
 
         const habit = habitId ? await ctx.db.get(habitId) : null;
+        // Blocks saved before habit ownership was checked can point at someone
+        // else's habit. Its name must not reach this user's phone.
+        if (habit && habit.userId !== user._id) continue;
         const name = habit?.name ?? b.title ?? "Your habit";
         due.push({
           userId: user._id,
