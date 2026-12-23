@@ -2,6 +2,7 @@
 import { convexTest } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { Id } from "./_generated/dataModel";
 import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
@@ -14,7 +15,7 @@ const modules = import.meta.glob("./**/*.ts");
  */
 const DELIBERATELY_PUBLIC: Record<string, string> = {
   "feed:getPublicFeed":
-    "Activity from challenges whose owner chose Public (\"Anyone can see\").",
+    "Always empty. Stays callable for installed versions that might ask.",
   "popularRoutines:listAll": "Catalog content. Holds no user data.",
   "popularRoutines:listByCategory": "Catalog content. Holds no user data.",
   "popularRoutines:getBySlug": "Catalog content. Holds no user data.",
@@ -52,7 +53,7 @@ type ValidatorJson =
 
 type PublicFunction = {
   name: string;
-  kind: "query" | "mutation" | "action";
+  kind: "query" | "mutation" | "action" | "http";
   args: ValidatorJson;
   handler: (ctx: unknown, args: unknown) => unknown;
 };
@@ -67,14 +68,23 @@ async function publicFunctions(): Promise<PublicFunction[]> {
         isPublic?: boolean;
         isQuery?: boolean;
         isMutation?: boolean;
+        isHttp?: boolean;
         exportArgs?: () => string;
         _handler?: PublicFunction["handler"];
       } | null;
-      if (!fn?.isPublic) continue;
+      if (!fn?.isPublic && !fn?.isHttp) continue;
       found.push({
         name: `${path.slice(2, -3)}:${exportName}`,
-        kind: fn.isQuery ? "query" : fn.isMutation ? "mutation" : "action",
-        args: JSON.parse(fn.exportArgs!()) as ValidatorJson,
+        kind: fn.isHttp
+          ? "http"
+          : fn.isQuery
+            ? "query"
+            : fn.isMutation
+              ? "mutation"
+              : "action",
+        args: fn.exportArgs
+          ? (JSON.parse(fn.exportArgs()) as ValidatorJson)
+          : { type: "any" },
         handler: fn._handler!,
       });
     }
@@ -87,25 +97,52 @@ const FIX =
   "convex/lib/access.ts, make it internal, or add it to DELIBERATELY_PUBLIC " +
   "with the reason.";
 
-/** Fills every argument, using the target person's ids wherever one fits. */
-function buildArgs(json: ValidatorJson, target: Target, field = ""): unknown {
+/**
+ * One way to fill in a function's arguments. The plain one uses the target's
+ * ids everywhere; the others look for a check that only covers some of them.
+ */
+type Shape = {
+  label: string;
+  /** Which member of each union to use. */
+  branch?: number;
+  /** Leave optional arguments out. */
+  requiredOnly?: boolean;
+  /** Use the target's id for this field only, and the caller's own elsewhere. */
+  onlyTheirs?: string;
+};
+
+function buildArgs(
+  json: ValidatorJson,
+  target: Target,
+  own: Target = target,
+  shape: Shape = { label: "" },
+  field = "",
+): unknown {
   switch (json.type) {
     case "id": {
-      const id = target.ids[json.tableName];
-      if (!id) throw new Error(`Seed a ${json.tableName} row in seedTarget()`);
+      const from =
+        shape.onlyTheirs === undefined || shape.onlyTheirs === field
+          ? target
+          : own;
+      const id = from.ids[json.tableName];
+      if (!id) throw new Error(`Seed a ${json.tableName} row in seedPerson()`);
       return id;
     }
     case "object":
       return Object.fromEntries(
-        Object.entries(json.value).map(([name, entry]) => [
-          name,
-          buildArgs(entry.fieldType, target, name),
-        ]),
+        Object.entries(json.value)
+          .filter(([, entry]) => !(entry.optional && shape.requiredOnly))
+          .map(([name, entry]) => [
+            name,
+            buildArgs(entry.fieldType, target, own, shape, name),
+          ]),
       );
     case "array":
-      return [buildArgs(json.value, target, field)];
-    case "union":
-      return buildArgs(json.value[0], target, field);
+      return [buildArgs(json.value, target, own, shape, field)];
+    case "union": {
+      const member = Math.min(shape.branch ?? 0, json.value.length - 1);
+      return buildArgs(json.value[member], target, own, shape, field);
+    }
     case "literal":
       return json.value;
     case "number":
@@ -117,25 +154,74 @@ function buildArgs(json: ValidatorJson, target: Target, field = ""): unknown {
     case "any":
       return {};
     case "string":
+      if (field.endsWith("Id") && !(field in target.strings)) {
+        throw new Error(
+          `"${field}" is a plain string. Declare it with v.id(...), or add it ` +
+            "to the strings in seedPerson().",
+        );
+      }
       return target.strings[field] ?? "value";
   }
+}
+
+function shapesOf(args: ValidatorJson): Shape[] {
+  const idFields = new Set<string>();
+  let branches = 1;
+  let hasOptional = false;
+  const visit = (json: ValidatorJson, field: string) => {
+    if (json.type === "id") idFields.add(field);
+    if (json.type === "array") visit(json.value, field);
+    if (json.type === "union") {
+      branches = Math.max(branches, json.value.length);
+      for (const member of json.value) visit(member, field);
+    }
+    if (json.type === "object") {
+      for (const [name, entry] of Object.entries(json.value)) {
+        hasOptional ||= entry.optional;
+        visit(entry.fieldType, name);
+      }
+    }
+  };
+  visit(args, "");
+
+  const shapes: Shape[] = [{ label: "their ids" }];
+  for (let branch = 1; branch < branches; branch++) {
+    shapes.push({ label: `their ids, union member ${branch}`, branch });
+  }
+  if (hasOptional) {
+    shapes.push({ label: "their ids, required only", requiredOnly: true });
+  }
+  if (idFields.size > 1) {
+    for (const onlyTheirs of idFields) {
+      shapes.push({ label: `only ${onlyTheirs} theirs`, onlyTheirs });
+    }
+  }
+  return shapes;
 }
 
 type Target = { ids: Record<string, string>; strings: Record<string, string> };
 
 const DAY = "2026-06-01";
 
-/** One person with a private challenge and a row in every table that has an owner. */
-async function seedTarget(t: ReturnType<typeof convexTest>): Promise<Target> {
+/**
+ * One person with a row in every table that has an owner. `mark` goes in the
+ * content nobody else may see.
+ */
+async function seedPerson(
+  t: ReturnType<typeof convexTest>,
+  name: "target" | "stranger",
+  mark: string,
+  visibility: "private" | "public" = "private",
+): Promise<Target> {
   return await t.run(async (ctx) => {
     const users = await ctx.db.insert("users", {
-      clerkId: "clerk_target",
-      displayName: "Target",
+      clerkId: `clerk_${name}`,
+      displayName: name,
       onboardingComplete: true,
       hasSeenTutorial: false,
       longestStreak: 9,
       lifetimeRestartCount: 4,
-      identityStatement: "SECRET statement",
+      identityStatement: `${mark} statement`,
       preferences: { timezone: "UTC", waterUnit: "oz" },
     });
     const challenges = await ctx.db.insert("challenges", {
@@ -143,14 +229,14 @@ async function seedTarget(t: ReturnType<typeof convexTest>): Promise<Target> {
       startDate: DAY,
       currentDay: 1,
       status: "active",
-      visibility: "private",
+      visibility,
       daysTotal: 75,
     });
     await ctx.db.patch(users, { currentChallengeId: challenges });
     const habitDefinitions = await ctx.db.insert("habitDefinitions", {
       challengeId: challenges,
       userId: users,
-      name: "SECRET habit",
+      name: `${mark} habit`,
       blockType: "task",
       isHard: true,
       isActive: true,
@@ -164,7 +250,7 @@ async function seedTarget(t: ReturnType<typeof convexTest>): Promise<Target> {
       date: DAY,
       completed: true,
     });
-    const _storage = await ctx.storage.store(new Blob(["SECRET photo"]));
+    const _storage = await ctx.storage.store(new Blob([`${mark} photo`]));
     await ctx.db.insert("dailyLogs", {
       challengeId: challenges,
       userId: users,
@@ -184,7 +270,7 @@ async function seedTarget(t: ReturnType<typeof convexTest>): Promise<Target> {
       type: "day_completed",
       challengeId: challenges,
       dayNumber: 1,
-      message: "SECRET activity",
+      message: `${mark} activity`,
       createdAt: new Date().toISOString(),
     });
     await ctx.db.insert("feedReactions", {
@@ -206,14 +292,14 @@ async function seedTarget(t: ReturnType<typeof convexTest>): Promise<Target> {
       dayPlanId: dayPlans,
       date: DAY,
       kind: "custom",
-      title: "SECRET block",
+      title: `${mark} block`,
       startMin: 600,
       durationMin: 30,
       reminderEnabled: false,
     });
     const coachThreads = await ctx.db.insert("coachThreads", {
       userId: users,
-      title: "SECRET thread",
+      title: `${mark} thread`,
       source: "coach",
       createdAt: 1,
       updatedAt: 1,
@@ -223,20 +309,20 @@ async function seedTarget(t: ReturnType<typeof convexTest>): Promise<Target> {
       threadId: coachThreads,
       userId: users,
       role: "user",
-      content: "SECRET message",
+      content: `${mark} message`,
       createdAt: 1,
     });
     await ctx.db.insert("pushSubscriptions", {
       userId: users,
-      endpoint: "https://push.example/target",
-      keys: { auth: "SECRET auth", p256dh: "SECRET key" },
+      endpoint: `https://push.example/${name}`,
+      keys: { auth: `${mark} auth`, p256dh: `${mark} key` },
       platform: "ios",
       createdAt: 1,
       lastSeenAt: 1,
       enabled: true,
     });
     const other = await ctx.db.insert("users", {
-      clerkId: "clerk_other",
+      clerkId: `clerk_other_${name}`,
       displayName: "Other",
       preferences: { timezone: "UTC", waterUnit: "oz" },
     });
@@ -245,6 +331,35 @@ async function seedTarget(t: ReturnType<typeof convexTest>): Promise<Target> {
       friendId: users,
       status: "pending",
       createdAt: DAY,
+    });
+    await ctx.db.insert("connectedDevices", {
+      userId: users,
+      provider: "oura",
+      accessToken: `${mark} token`,
+      isActive: true,
+    });
+    await ctx.db.insert("nudges", {
+      fromUserId: other,
+      toUserId: users,
+      createdAt: new Date().toISOString(),
+    });
+    await ctx.db.insert("coachAuditLog", {
+      userId: users,
+      action: "export",
+      detail: `${mark} audit`,
+      createdAt: 1,
+    });
+    await ctx.db.insert("notificationDeliveries", {
+      userId: users,
+      slot: "morning",
+      localDate: DAY,
+      sentAt: 1,
+    });
+    await ctx.db.insert("blockReminderDeliveries", {
+      userId: users,
+      blockId: planBlocks,
+      localDate: DAY,
+      sentAt: 1,
     });
     return {
       ids: {
@@ -260,9 +375,10 @@ async function seedTarget(t: ReturnType<typeof convexTest>): Promise<Target> {
         friendships,
       },
       strings: {
-        clerkId: "clerk_target",
-        endpoint: "https://push.example/target",
-        searchTerm: "Target",
+        clerkId: `clerk_${name}`,
+        externalId: "value",
+        endpoint: `https://push.example/${name}`,
+        searchTerm: name,
         date: DAY,
         startDate: DAY,
         userTimezone: "UTC",
@@ -287,7 +403,7 @@ async function allRows(t: ReturnType<typeof convexTest>) {
   return new Map(rows);
 }
 
-type Caller = "signed out" | "a signed-in stranger";
+type Caller = "signed out" | "a stranger" | "a friend" | "someone they blocked";
 
 /**
  * Calls the function with the target's ids. With `erased`, the target's rows
@@ -297,41 +413,40 @@ type Caller = "signed out" | "a signed-in stranger";
 async function callAgainstTarget(
   fn: PublicFunction,
   caller: Caller,
+  shape: Shape,
   { erased }: { erased: boolean },
 ) {
   const t = convexTest(schema, modules);
-  const target = await seedTarget(t);
-  const own = await t.run(async (ctx) => {
-    const stranger = await ctx.db.insert("users", {
-      clerkId: "clerk_stranger",
-      displayName: "Stranger",
-      preferences: { timezone: "UTC", waterUnit: "oz" },
-    });
-    const challenge = await ctx.db.insert("challenges", {
-      userId: stranger,
-      startDate: DAY,
-      currentDay: 1,
-      status: "active",
-      visibility: "private",
-    });
-    await ctx.db.patch(stranger, { currentChallengeId: challenge });
-    return { stranger, challenge };
-  });
+  const target = await seedPerson(
+    t,
+    "target",
+    "SECRET",
+    // Blocked people get nothing even from a public challenge; friends get
+    // nothing from a private one.
+    caller === "someone they blocked" ? "public" : "private",
+  );
+  const theirRows = [...(await allRows(t)).keys()];
+  const own = await seedPerson(t, "stranger", "own");
+  if (caller === "a friend" || caller === "someone they blocked") {
+    await t.run((ctx) =>
+      ctx.db.insert("friendships", {
+        userId: target.ids.users as Id<"users">,
+        friendId: own.ids.users as Id<"users">,
+        status: caller === "a friend" ? "accepted" : "blocked",
+        createdAt: DAY,
+      }),
+    );
+  }
   if (erased) {
     await t.run(async (ctx) => {
-      for (const table of TABLES) {
-        for (const row of await ctx.db.query(table).collect()) {
-          if (row._id === own.stranger || row._id === own.challenge) continue;
-          await ctx.db.delete(row._id);
-        }
-      }
-      await ctx.storage.delete(target.ids._storage as never);
+      for (const id of theirRows) await ctx.db.delete(id as Id<"users">);
+      await ctx.storage.delete(target.ids._storage as Id<"_storage">);
     });
   }
   const before = await allRows(t);
   const as =
     caller === "signed out" ? t : t.withIdentity({ subject: "clerk_stranger" });
-  const args = buildArgs(fn.args, target) as Record<string, never>;
+  const args = buildArgs(fn.args, target, own, shape) as Record<string, never>;
 
   let answer: unknown;
   try {
@@ -347,17 +462,24 @@ async function callAgainstTarget(
   }
 
   const after = await allRows(t);
-  const damaged = [...before]
-    .filter(([id, row]) => after.get(id) !== row)
-    .filter(([id]) => id !== own.stranger && id !== own.challenge)
-    .map(([id]) => id);
+  const damaged = theirRows.filter((id) => after.get(id) !== before.get(id));
   const targetIds = Object.values(target.ids);
+  const namesTarget = (saved: string) => targetIds.some((id) => saved.includes(id));
   // Rows the caller added or changed, theirs included, that point at the target.
   const planted = [...after]
-    .filter(([id, row]) => before.get(id) !== row)
-    .filter(([, row]) => targetIds.some((id) => row.includes(id)))
+    .filter(([id, row]) => before.get(id) !== row && namesTarget(row))
     .map(([, row]) => row);
-  return { answer: JSON.stringify(answer) ?? "undefined", damaged, planted };
+  // Work left to run later, such as a push notification to the target.
+  const scheduled = await t.run(async (ctx) =>
+    (await ctx.db.system.query("_scheduled_functions").collect())
+      .map((job) => JSON.stringify([job.name, job.args]))
+      .filter(namesTarget),
+  );
+  return {
+    answer: JSON.stringify(answer) ?? "undefined",
+    damaged,
+    planted: [...planted, ...scheduled],
+  };
 }
 
 const functions = await publicFunctions();
@@ -367,11 +489,16 @@ const functions = await publicFunctions();
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"], now: new Date(`${DAY}T12:00:00Z`) });
   vi.spyOn(Math, "random").mockReturnValue(0.5);
+  vi.stubGlobal("fetch", async () => {
+    throw new Error("No network in tests");
+  });
 });
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
+const listed = functions.filter((fn) => fn.name in DELIBERATELY_PUBLIC);
 const checked = functions.filter((fn) => !(fn.name in DELIBERATELY_PUBLIC));
 
 describe("every public function", () => {
@@ -381,19 +508,52 @@ describe("every public function", () => {
     expect(names).toContain("challenges:getChallenge");
     expect(names).toContain("friends:searchUsers");
     expect(names).toContain("personalize:chat");
-    for (const listed of [
+    for (const name of [
       ...Object.keys(DELIBERATELY_PUBLIC),
       ...Object.keys(REACHES_STRANGERS),
     ]) {
-      expect(names, `${listed} is listed but no longer public`).toContain(listed);
+      expect(names, `${name} is listed but no longer public`).toContain(name);
     }
   });
+
+  test("is tried against a row in every table that has an owner", async () => {
+    const t = convexTest(schema, modules);
+    await seedPerson(t, "target", "SECRET");
+    const rows = [...(await allRows(t)).keys()];
+    for (const table of TABLES) {
+      const { documentType } = (
+        schema.tables[table] as unknown as {
+          export: () => { documentType: ValidatorJson };
+        }
+      ).export();
+      if (!JSON.stringify(documentType).includes('"tableName":"users"')) continue;
+      expect(
+        rows.some((id) => id.endsWith(table)),
+        `Seed a ${table} row in seedPerson()`,
+      ).toBe(true);
+    }
+  });
+
+  test("is a query, mutation or action, because HTTP endpoints aren't tried here", () => {
+    expect(functions.filter((fn) => fn.kind === "http").map((fn) => fn.name)).toEqual([]);
+  });
+
+  test.each(listed)(
+    "$name is listed as public, so it says nothing about anyone",
+    async (fn) => {
+      const shape = { label: "" };
+      const real = await callAgainstTarget(fn, "signed out", shape, { erased: false });
+      const gone = await callAgainstTarget(fn, "signed out", shape, { erased: true });
+      expect(real.answer).toBe(gone.answer);
+      expect(real.damaged).toEqual([]);
+    },
+  );
 
   test.each(checked)(
     "$name asks who is calling before it touches any data",
     async ({ name, handler, args }) => {
       const t = convexTest(schema, modules);
-      const target = await seedTarget(t);
+      const target = await seedPerson(t, "target", "SECRET");
       const getUserIdentity = vi.fn(async () => null);
       const touched: string[] = [];
       const ctx = new Proxy(
@@ -421,24 +581,35 @@ describe("every public function", () => {
     },
   );
 
-  describe.each<Caller>(["signed out", "a signed-in stranger"])(
-    "called by %s with someone else's ids",
-    (caller) => {
-      test.each(checked)("$name leaves their rows alone", async (fn) => {
-        const real = await callAgainstTarget(fn, caller, { erased: false });
-        expect(real.damaged, `${fn.name} changed someone else's rows`).toEqual([]);
-        expect(real.answer).not.toContain("SECRET");
-        if (caller === "a signed-in stranger" && fn.name in REACHES_STRANGERS) {
-          return;
-        }
-        expect(real.planted, `${fn.name} saved a link to their data`).toEqual([]);
-
-        const gone = await callAgainstTarget(fn, caller, { erased: true });
-        expect(
-          real.answer,
-          `${fn.name} answers differently when the ids are real. ${FIX}`,
-        ).toBe(gone.answer);
-      });
-    },
+  const attempts = checked.flatMap((fn) =>
+    shapesOf(fn.args).map((shape) => ({ name: fn.name, using: shape.label, fn, shape })),
   );
+
+  describe.each<Caller>(["signed out", "a stranger"])("called by %s", (caller) => {
+    test.each(attempts)("$name leaves others' rows alone, using $using", async ({ fn, shape }) => {
+      const real = await callAgainstTarget(fn, caller, shape, { erased: false });
+      expect(real.damaged, `${fn.name} changed someone else's rows`).toEqual([]);
+      expect(real.answer).not.toContain("SECRET");
+      if (caller === "a stranger" && fn.name in REACHES_STRANGERS) return;
+      expect(real.planted, `${fn.name} saved a link to their data`).toEqual([]);
+
+      const gone = await callAgainstTarget(fn, caller, shape, { erased: true });
+      expect(
+        real.answer,
+        `${fn.name} answers differently when the ids are real. ${FIX}`,
+      ).toBe(gone.answer);
+    });
+  });
+
+  // These two may be told the person exists, so only what they see and change
+  // is checked.
+  describe.each<Caller>(["a friend", "someone they blocked"])("called by %s", (caller) => {
+    test.each(attempts)("$name keeps private things private, using $using", async ({ fn, shape }) => {
+      const { answer, damaged } = await callAgainstTarget(fn, caller, shape, {
+        erased: false,
+      });
+      expect(answer).not.toContain("SECRET");
+      expect(damaged, `${fn.name} changed someone else's rows`).toEqual([]);
+    });
+  });
 });

@@ -1,11 +1,18 @@
 import { v, ConvexError } from "convex/values";
-import { mutation, query, MutationCtx } from "./_generated/server";
+import { mutation, query, MutationCtx, QueryCtx } from "./_generated/server";
 import { Doc, Id } from "./_generated/dataModel";
 import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
-import { ownChallenge, ownUser, requireOwnChallenge } from "./lib/access";
+import {
+  dailyLogOn,
+  ownChallenge,
+  ownUser,
+  refile,
+  requireOwnChallenge,
+} from "./lib/access";
 import {
   getTodayInTimezone,
   computeDayNumber,
+  getDateForDay,
   isDayEditable,
 } from "./lib/dayCalculation";
 
@@ -49,33 +56,65 @@ function validateEditWindow(
   }
 }
 
+const PHOTO_ATTACH_WINDOW_MS = 60 * 60 * 1000;
+
 /**
- * Storage ids carry no owner, so a photo belongs to whoever's log it is already
- * on. Without this, someone holding another person's storage id could put it on
- * their own log and be given a link to the photo.
+ * The owners of every challenge with this photo on a log. A storage id carries
+ * no owner and says nothing about who sent it, so this is the only evidence of
+ * whose photo it is. More than one owner means nobody can prove it's theirs.
  */
-async function requireUnclaimedPhoto(
-  ctx: MutationCtx,
-  user: Doc<"users">,
-  storageId: Id<"_storage"> | undefined,
-) {
-  if (!storageId) return;
-  const claims = [
-    ctx.db
+async function photoOwners(
+  ctx: QueryCtx,
+  storageId: Id<"_storage">,
+): Promise<Set<Id<"users"> | undefined>> {
+  const logs = [
+    ...(await ctx.db
       .query("dailyLogs")
-      .withIndex("by_progress_photo", (q) => q.eq("progressPhotoId", storageId)),
-    ctx.db
+      .withIndex("by_progress_photo", (q) => q.eq("progressPhotoId", storageId))
+      .collect()),
+    ...(await ctx.db
       .query("dailyLogs")
       .withIndex("by_progress_photo_thumb", (q) =>
         q.eq("progressPhotoThumbId", storageId),
-      ),
+      )
+      .collect()),
   ];
-  for (const claim of claims) {
-    const someoneElses = await claim
-      .filter((q) => q.neq(q.field("userId"), user._id))
-      .first();
-    if (someoneElses) throw new Error("Photo not found");
-  }
+  const challenges = await Promise.all(
+    logs.map((log) => ctx.db.get(log.challengeId)),
+  );
+  return new Set(challenges.map((challenge) => challenge?.userId));
+}
+
+/** A link to the photo, if it is on the user's logs and nobody else's. */
+async function ownPhotoUrl(
+  ctx: QueryCtx,
+  user: Doc<"users">,
+  storageId: Id<"_storage">,
+): Promise<string | null> {
+  const owners = await photoOwners(ctx, storageId);
+  return owners.size === 1 && owners.has(user._id)
+    ? await ctx.storage.getUrl(storageId)
+    : null;
+}
+
+/**
+ * Refuses a photo that may be someone else's: one on another person's log, or
+ * an older file on nobody's, such as a photo its owner has replaced. Clients
+ * attach a photo as soon as it has uploaded.
+ */
+async function requireAttachablePhoto(
+  ctx: MutationCtx,
+  user: Doc<"users">,
+  storageId: Id<"_storage"> | undefined,
+  current: Id<"_storage"> | undefined,
+) {
+  if (!storageId || storageId === current) return;
+  const owners = await photoOwners(ctx, storageId);
+  if (owners.size === 1 && owners.has(user._id)) return;
+  const file = await ctx.db.system.get(storageId);
+  const justUploaded =
+    file !== null && file._creationTime > Date.now() - PHOTO_ATTACH_WINDOW_MS;
+  if (owners.size > 0 || !justUploaded) throw new Error("Photo not found");
 }
 
 export const getDailyLog = query({
@@ -101,13 +140,7 @@ export const getDailyLogByDate = query({
   },
   handler: async (ctx, args) => {
     const user = await ownUser(ctx, args.userId);
-    if (!user) return null;
-    return await ctx.db
-      .query("dailyLogs")
-      .withIndex("by_date", (q) =>
-        q.eq("userId", user._id).eq("date", args.date)
-      )
-      .unique();
+    return user ? await dailyLogOn(ctx, user._id, args.date) : null;
   },
 });
 
@@ -148,15 +181,25 @@ export const createOrUpdateDailyLog = mutation({
       validateEditWindow(challenge, args.dayNumber, args.userTimezone);
     }
 
-    await requireUnclaimedPhoto(ctx, user, args.progressPhotoId);
-    await requireUnclaimedPhoto(ctx, user, args.progressPhotoThumbId);
-
     const existingLog = await ctx.db
       .query("dailyLogs")
       .withIndex("by_challenge_day", (q) =>
         q.eq("challengeId", args.challengeId).eq("dayNumber", args.dayNumber)
       )
       .unique();
+
+    await requireAttachablePhoto(
+      ctx,
+      user,
+      args.progressPhotoId,
+      existingLog?.progressPhotoId,
+    );
+    await requireAttachablePhoto(
+      ctx,
+      user,
+      args.progressPhotoThumbId,
+      existingLog?.progressPhotoThumbId,
+    );
 
     // Calculate if outdoor workout is completed
     const workout1 = args.workout1 ?? existingLog?.workout1;
@@ -190,6 +233,7 @@ export const createOrUpdateDailyLog = mutation({
     if (existingLog) {
       // Update existing log
       await ctx.db.patch(existingLog._id, {
+        ...refile(existingLog, challenge, args.date),
         workout1: args.workout1 ?? existingLog.workout1,
         workout2: args.workout2 ?? existingLog.workout2,
         outdoorWorkoutCompleted,
@@ -298,6 +342,7 @@ export const updateWaterIntake = mutation({
 
     if (existingLog) {
       await ctx.db.patch(existingLog._id, {
+        ...refile(existingLog, challenge, args.date),
         waterIntakeOz: args.waterIntakeOz,
       });
       return existingLog._id;
@@ -328,23 +373,15 @@ export const getProgressPhotoUrl = query({
   handler: async (ctx, args) => {
     const user = await getAuthenticatedUserOrNull(ctx);
     if (!user) return null;
-    const ownLogs = await ctx.db
-      .query("dailyLogs")
-      .withIndex("by_user", (q) => q.eq("userId", user._id))
-      .collect();
-    const isOwnPhoto = ownLogs.some(
-      (log) =>
-        log.progressPhotoId === args.storageId ||
-        log.progressPhotoThumbId === args.storageId,
-    );
-    return isOwnPhoto ? await ctx.storage.getUrl(args.storageId) : null;
+    return await ownPhotoUrl(ctx, user, args.storageId);
   },
 });
 
 export const getProgressPhotos = query({
   args: { challengeId: v.id("challenges") },
   handler: async (ctx, args) => {
-    if (!(await ownChallenge(ctx, args.challengeId))) return [];
+    const user = await getAuthenticatedUserOrNull(ctx);
+    if (!user || !(await ownChallenge(ctx, args.challengeId))) return [];
     const logs = await ctx.db
       .query("dailyLogs")
       .withIndex("by_challenge", (q) => q.eq("challengeId", args.challengeId))
@@ -353,10 +390,10 @@ export const getProgressPhotos = query({
     const photosWithUrls = [];
     for (const log of logs) {
       if (log.progressPhotoId) {
-        const url = await ctx.storage.getUrl(log.progressPhotoId);
+        const url = await ownPhotoUrl(ctx, user, log.progressPhotoId);
         if (url) {
           const thumbUrl = log.progressPhotoThumbId
-            ? await ctx.storage.getUrl(log.progressPhotoThumbId)
+            ? await ownPhotoUrl(ctx, user, log.progressPhotoThumbId)
             : null;
           photosWithUrls.push({
             dayNumber: log.dayNumber,
@@ -400,6 +437,11 @@ export const clearWorkout = mutation({
       (workout1?.isOutdoor ?? false) || (workout2?.isOutdoor ?? false);
 
     await ctx.db.patch(existingLog._id, {
+      ...refile(
+        existingLog,
+        challenge,
+        getDateForDay(challenge.startDate, args.dayNumber),
+      ),
       ...(args.workoutNumber === 1 ? { workout1: undefined } : { workout2: undefined }),
       outdoorWorkoutCompleted,
       allRequirementsMet: false,
@@ -470,6 +512,7 @@ export const quickLogWorkout = mutation({
         existingLog.progressPhotoId !== undefined;
 
       await ctx.db.patch(existingLog._id, {
+        ...refile(existingLog, challenge, args.date),
         [workoutField]: workoutData,
         outdoorWorkoutCompleted,
         allRequirementsMet,

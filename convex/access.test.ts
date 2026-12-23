@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { convexTest } from "convex-test";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import {
@@ -222,6 +222,52 @@ describe("progress photos", () => {
     ).toEqual([]);
   });
 
+  test("copied onto someone else's log before this was checked are linked for nobody", async () => {
+    // Two people's logs name the same file, and nothing says whose it was first.
+    const { t, owner, stranger, as } = await cast("private");
+    const { photo, thumb } = await addPhoto(t, owner);
+    const copy = await addPhoto(t, stranger);
+    await t.run(async (ctx) => {
+      const log = (await ctx.db.query("dailyLogs").collect()).find(
+        (row) => row.progressPhotoId === copy.photo,
+      )!;
+      await ctx.db.patch(log._id, { progressPhotoId: photo, progressPhotoThumbId: thumb });
+    });
+
+    for (const [who, person] of [["stranger", stranger], ["owner", owner]] as const) {
+      expect(
+        await as[who].query(api.dailyLogs.getProgressPhotos, { challengeId: person.challengeId }),
+      ).toEqual([]);
+      for (const storageId of [photo, thumb]) {
+        expect(await as[who].query(api.dailyLogs.getProgressPhotoUrl, { storageId })).toBeNull();
+      }
+    }
+  });
+
+  test("cannot be claimed after their owner replaces them", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { t, owner, stranger, as } = await cast("private");
+      const { photo: replaced } = await addPhoto(t, owner);
+      vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
+      const retake = await t.run((ctx) => ctx.storage.store(new Blob(["retake"])));
+      const save = (person: typeof owner, progressPhotoId: Id<"_storage">) => ({
+        challengeId: person.challengeId,
+        userId: person.userId,
+        dayNumber: 1,
+        date: person.date,
+        progressPhotoId,
+      });
+      await as.owner.mutation(api.dailyLogs.createOrUpdateDailyLog, save(owner, retake));
+
+      await expect(
+        as.stranger.mutation(api.dailyLogs.createOrUpdateDailyLog, save(stranger, replaced)),
+      ).rejects.toThrow("Photo not found");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("can be saved by their owner, and saved again", async () => {
     const { t, owner, as } = await cast("private");
     const photo = await t.run((ctx) => ctx.storage.store(new Blob(["photo"])));
@@ -380,6 +426,180 @@ describe("ids that don't belong together", () => {
   });
 });
 
+/**
+ * Until ownership was checked, anyone could save a row that joined their own
+ * account to someone else's challenge. Such rows may still exist, so the
+ * challenge decides who a row belongs to, not the user id saved on it.
+ */
+describe("rows filed under the wrong person", () => {
+  async function plantLog(
+    t: T,
+    challengeOf: Awaited<ReturnType<typeof addPerson>>,
+    labelled: Awaited<ReturnType<typeof addPerson>>,
+    date: string,
+  ) {
+    return await t.run((ctx) =>
+      ctx.db.insert("dailyLogs", {
+        challengeId: challengeOf.challengeId,
+        userId: labelled.userId,
+        dayNumber: 1,
+        date,
+        outdoorWorkoutCompleted: false,
+        dietFollowed: false,
+        noAlcohol: false,
+        waterIntakeOz: 0,
+        readingMinutes: 0,
+        allRequirementsMet: false,
+      }),
+    );
+  }
+
+  test("a daily log in your challenge is yours, whoever's id is on it", async () => {
+    const { t, owner, stranger, as } = await cast("private");
+    await plantLog(t, owner, stranger, "2020-01-01");
+    const photo = await t.run((ctx) => ctx.storage.store(new Blob(["photo"])));
+    await as.owner.mutation(api.dailyLogs.createOrUpdateDailyLog, {
+      challengeId: owner.challengeId,
+      userId: owner.userId,
+      dayNumber: 1,
+      date: owner.date,
+      dietFollowed: true,
+      progressPhotoId: photo,
+    });
+
+    for (const date of ["2020-01-01", owner.date]) {
+      expect(
+        await as.stranger.query(api.dailyLogs.getDailyLogByDate, { userId: stranger.userId, date }),
+      ).toBeNull();
+    }
+    expect(await as.stranger.query(api.dailyLogs.getProgressPhotoUrl, { storageId: photo })).toBeNull();
+    expect(await as.owner.query(api.dailyLogs.getProgressPhotoUrl, { storageId: photo })).toContain("https://");
+    expect(
+      await as.owner.query(api.dailyLogs.getDailyLogByDate, { userId: owner.userId, date: owner.date }),
+    ).toMatchObject({ userId: owner.userId, dietFollowed: true });
+  });
+
+  test("a wrongly labelled log is not readable even before its owner touches it", async () => {
+    const { t, owner, stranger, as } = await cast("private");
+    await plantLog(t, owner, stranger, stranger.date);
+    expect(
+      await as.stranger.query(api.dailyLogs.getDailyLogByDate, {
+        userId: stranger.userId,
+        date: stranger.date,
+      }),
+    ).toBeNull();
+  });
+
+  test.each(["updateWaterIntake", "quickLogWorkout", "clearWorkout", "reconcileMissedDays"] as const)(
+    "%s takes a wrongly labelled log back",
+    async (change) => {
+      const { t, owner, stranger, as } = await cast("private");
+      const logId = await plantLog(t, owner, stranger, "2020-01-01");
+      if (change === "reconcileMissedDays") {
+        await t.run(async (ctx) => {
+          await ctx.db.patch(owner.challengeId, { startDate: getDateForDay(owner.date, 0) });
+          await ctx.db.delete(owner.habitDefinitionId);
+        });
+        await as.owner.mutation(api.challenges.reconcileMissedDays, {
+          challengeId: owner.challengeId,
+          missedDays: [1],
+          mode: "hard",
+          userTimezone: TZ,
+        });
+      } else {
+        const [mutation, args] = changesTo(owner)[change];
+        await as.owner.mutation(mutation, args as never);
+      }
+      const log = await t.run((ctx) => ctx.db.get(logId));
+      expect(log?.userId).toBe(owner.userId);
+      expect(log?.date).not.toBe("2020-01-01");
+    },
+  );
+
+  test("a log elsewhere with your id on it doesn't break your own day", async () => {
+    const { t, owner, friend, stranger, as } = await cast("friends");
+    await addPhoto(t, owner);
+    await plantLog(t, stranger, owner, owner.date);
+    await t.run((ctx) => ctx.db.delete(owner.habitDefinitionId));
+
+    expect(
+      await as.owner.query(api.dailyLogs.getDailyLogByDate, { userId: owner.userId, date: owner.date }),
+    ).toMatchObject({ challengeId: owner.challengeId });
+    expect((await as.owner.query(api.todayPulse.getTodayPulse, {})).youCompleteToday).toBe(false);
+    expect((await as.friend.query(api.todayPulse.getTodayPulse, {})).friends).toHaveLength(1);
+    expect(friend.userId).not.toBe(owner.userId);
+    expect(
+      await t.query(internal.reminders.isDayAlreadyComplete, {
+        userId: owner.userId,
+        localDate: owner.date,
+      }),
+    ).toBe(false);
+  });
+
+  async function plantEntry(
+    t: T,
+    habitOf: Awaited<ReturnType<typeof addPerson>>,
+    challengeOf: Awaited<ReturnType<typeof addPerson>>,
+  ) {
+    await t.run((ctx) =>
+      ctx.db.insert("habitEntries", {
+        habitDefinitionId: habitOf.habitDefinitionId,
+        challengeId: challengeOf.challengeId,
+        userId: challengeOf.userId,
+        dayNumber: 1,
+        date: "2020-01-01",
+        value: 7,
+        completed: true,
+      }),
+    );
+  }
+
+  test("someone else's habit never shows up among your entries", async () => {
+    const { t, owner, stranger, as } = await cast("private");
+    await plantEntry(t, owner, stranger);
+    const { challengeId } = stranger;
+    expect(await as.stranger.query(api.habitEntries.getAllEntriesForChallenge, { challengeId })).toEqual([]);
+    expect(await as.stranger.query(api.habitEntries.getEntriesForDay, { challengeId, dayNumber: 1 })).toEqual([]);
+  });
+
+  test.each(["toggleTaskEntry", "updateCounterEntry", "reconcileMissedDays"] as const)(
+    "%s brings your habit's entry back to your challenge",
+    async (change) => {
+      const { t, owner, stranger, as } = await cast("private");
+      await plantEntry(t, owner, stranger);
+      if (change === "reconcileMissedDays") {
+        await t.run((ctx) =>
+          ctx.db.patch(owner.challengeId, { startDate: getDateForDay(owner.date, 0) }),
+        );
+        await as.owner.mutation(api.challenges.reconcileMissedDays, {
+          challengeId: owner.challengeId,
+          missedDays: [1],
+          mode: "hard",
+          userTimezone: TZ,
+        });
+      } else {
+        const [mutation, args] = changesTo(owner)[change];
+        await as.owner.mutation(mutation, {
+          ...args,
+          ...(change === "updateCounterEntry" && { value: 12 }),
+        } as never);
+      }
+
+      expect(
+        await as.owner.query(api.habitEntries.checkDayComplete, {
+          challengeId: owner.challengeId,
+          dayNumber: 1,
+        }),
+      ).toBe(true);
+      const [entry] = await as.owner.query(api.habitEntries.getAllEntriesForChallenge, {
+        challengeId: owner.challengeId,
+      });
+      expect(entry.userId).toBe(owner.userId);
+      expect(entry.date).not.toBe("2020-01-01");
+    },
+  );
+});
+
 describe("the day plan", () => {
   const hours = { workStart: null, workEnd: null, windDownAt: "22:00" };
 
@@ -447,7 +667,34 @@ describe("the day plan", () => {
   });
 });
 
+describe("the public feed", () => {
+  test.each(VISIBILITIES)("is empty for everyone, with a %s challenge", async (visibility) => {
+    const { as } = await cast(visibility);
+    for (const who of ["owner", ...EVERYONE_ELSE] as const) {
+      expect(await as[who].query(api.feed.getPublicFeed, {})).toEqual([]);
+    }
+  });
+});
+
 describe("what friends see", () => {
+  test("no start date when the owner hides their day number", async () => {
+    const { t, owner, as } = await cast("friends");
+    const shown = async () =>
+      (await as.friend.query(api.feed.getFriendProgress, {}))[0]?.challenge;
+    expect(await shown()).toMatchObject({ currentDay: 1, startDate: owner.date });
+
+    await t.run((ctx) =>
+      ctx.db.patch(owner.userId, {
+        preferences: {
+          timezone: TZ,
+          waterUnit: "oz",
+          sharing: { showStreak: true, showDayNumber: false, showCompletionStatus: true },
+        },
+      }),
+    );
+    expect(await shown()).toMatchObject({ currentDay: null, startDate: "" });
+  });
+
   const names = (rows: Array<{ user: { displayName: string } | null } | null>) =>
     rows.map((row) => row?.user?.displayName);
 

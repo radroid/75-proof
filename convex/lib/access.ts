@@ -12,6 +12,10 @@ import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./auth";
  * doesn't exist: a thrown query error reaches React's error boundary, and open
  * screens re-run their queries signed out for a moment during sign-out.
  * Mutations use the `require…` helpers and refuse.
+ *
+ * A daily log or habit entry belongs to whoever owns its challenge or habit.
+ * The `userId` saved on the row isn't proof: rows from before these checks
+ * could be saved with anyone's.
  */
 
 /** The caller, if `userId` is theirs. Otherwise null. */
@@ -66,6 +70,39 @@ export async function requireOwnHabit(
     throw new Error("Habit not found");
   }
   return habit;
+}
+
+/**
+ * What to correct on a row the caller is about to change in their own
+ * challenge, if it was filed under another person or challenge. Usually nothing.
+ */
+export function refile(
+  row: Doc<"dailyLogs"> | Doc<"habitEntries">,
+  challenge: Doc<"challenges">,
+  date: string,
+) {
+  const { _id: challengeId, userId } = challenge;
+  return row.userId === userId && row.challengeId === challengeId
+    ? {}
+    : { userId, challengeId, date };
+}
+
+/** The user's daily log for a date, from a challenge that is theirs. */
+export async function dailyLogOn(
+  ctx: QueryCtx | MutationCtx,
+  userId: Id<"users">,
+  date: string,
+): Promise<Doc<"dailyLogs"> | null> {
+  const logs = await ctx.db
+    .query("dailyLogs")
+    .withIndex("by_date", (q) => q.eq("userId", userId).eq("date", date))
+    .order("desc")
+    .collect();
+  for (const log of logs) {
+    const challenge = await ctx.db.get(log.challengeId);
+    if (challenge?.userId === userId) return log;
+  }
+  return null;
 }
 
 /** True when the two have accepted each other and neither has blocked the other. */

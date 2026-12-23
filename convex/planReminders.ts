@@ -76,7 +76,7 @@ export const findDueBlockReminders = internalQuery({
       const challenge = user.currentChallengeId
         ? await ctx.db.get(user.currentChallengeId)
         : null;
-      const dayNumber = challenge
+      const dayNumber = challenge?.userId === user._id
         ? computeDayNumber(challenge.startDate, localDate)
         : null;
 

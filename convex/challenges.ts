@@ -12,7 +12,12 @@ import {
 } from "./lib/dayCalculation";
 import { STANDARD_HABITS } from "./lib/standardHabits";
 import { getAuthenticatedUser } from "./lib/auth";
-import { ownChallenge, ownUser, requireOwnChallenge } from "./lib/access";
+import {
+  ownChallenge,
+  ownUser,
+  refile,
+  requireOwnChallenge,
+} from "./lib/access";
 
 // The default routine slug the quick-start modal commits (mirrors
 // DEFAULT_TEMPLATE_SLUG in lib/routine-templates — its habit set is exactly
@@ -703,6 +708,7 @@ export const reconcileMissedDays = mutation({
 
           if (existing) {
             await ctx.db.patch(existing._id, {
+              ...refile(existing, challenge, dateStr),
               completed: true,
               ...(completionValue !== undefined ? { value: completionValue } : {}),
             });
@@ -732,6 +738,7 @@ export const reconcileMissedDays = mutation({
 
         if (existing) {
           await ctx.db.patch(existing._id, {
+            ...refile(existing, challenge, dateStr),
             allRequirementsMet: true,
             completedAt: existing.completedAt ?? nowIso,
             backfilled: true,
