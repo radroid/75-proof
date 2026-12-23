@@ -245,16 +245,20 @@ describe("someone whose name is an email address", () => {
 
   test("leaves only the number of matches in the server log", async () => {
     const { t, asViewer } = await cast();
-    await addPerson(t, "kim", "Sam Kim");
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    for (let i = 0; i < 11; i++) await addPerson(t, `s${i}`, `Sam ${i}`);
+    const kinds = ["log", "info", "warn", "error", "debug"] as const;
+    const spies = kinds.map((kind) => vi.spyOn(console, kind).mockImplementation(() => {}));
+    const logged = () => spies.flatMap((spy) => spy.mock.calls);
     try {
       await t.query(api.friends.searchUsers, { searchTerm: "sam" });
-      expect(log, "signed out").not.toHaveBeenCalled();
+      await asViewer.query(api.friends.searchUsers, { searchTerm: EMAIL });
+      await asViewer.query(api.friends.searchUsers, { searchTerm: "s" });
+      expect(logged(), "signed out, an address, too short").toEqual([]);
       await asViewer.query(api.friends.searchUsers, { searchTerm: "sam" });
-      // Hidden people count too, or a crowded search would go unnoticed.
-      expect(log.mock.calls).toEqual([["Name search matches:", 2]]);
+      // Everyone who matched, not the ten shown: the hidden ones matter most.
+      expect(logged()).toEqual([["Name search matches:", 12]]);
     } finally {
-      log.mockRestore();
+      spies.forEach((spy) => spy.mockRestore());
     }
   });
 
