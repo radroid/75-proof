@@ -243,6 +243,21 @@ describe("someone whose name is an email address", () => {
     expect(found.map((person) => person.displayName)).toEqual(["Sam Watched"]);
   });
 
+  test("leaves only the number of matches in the server log", async () => {
+    const { t, asViewer } = await cast();
+    await addPerson(t, "kim", "Sam Kim");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await t.query(api.friends.searchUsers, { searchTerm: "sam" });
+      expect(log, "signed out").not.toHaveBeenCalled();
+      await asViewer.query(api.friends.searchUsers, { searchTerm: "sam" });
+      // Hidden people count too, or a crowded search would go unnoticed.
+      expect(log.mock.calls).toEqual([["Name search matches:", 2]]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   test("still sees their own name, and can change it to be found", async () => {
     const { t, sam, viewer, asSam, asViewer } = await cast();
     await befriend(t, sam.userId, viewer.userId, "accepted");

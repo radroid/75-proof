@@ -193,6 +193,9 @@ export const searchUsers = query({
       // Near the most a search can read. People left out below still take up
       // room, and with a low limit the gaps would show that they exist.
       .take(1000);
+    // Only the count: search text and names stay out of the logs. If it nears
+    // 500, hidden people need leaving out of the search index instead.
+    console.log("Name search matches:", results.length);
 
     return results
       .filter((u) => u._id !== user._id && !isEmailLike(u.displayName))
