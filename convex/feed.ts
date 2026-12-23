@@ -57,7 +57,11 @@ export const getPersonalFeed = query({
       .order("desc")
       .take(50);
 
-    return activities;
+    // Lines saved on someone else's challenge aren't this person's activity.
+    const challenges = await Promise.all(
+      activities.map((activity) => ctx.db.get(activity.challengeId)),
+    );
+    return activities.filter((_, i) => challenges[i]?.userId === user._id);
   },
 });
 

@@ -664,6 +664,7 @@ describe("rows planted before ownership was checked", () => {
     await t.run((ctx) => ctx.db.delete(owner.activityId));
 
     expect(await as.friend.query(api.feed.getFriendsFeed, {})).toEqual([]);
+    expect(await as.owner.query(api.feed.getPersonalFeed, {})).toEqual([]);
     const { rows } = await as.friend.query(api.leaderboard.getFriendsLeaderboard, {});
     expect(rows.find((row) => row.user._id === owner.userId)?.daysThisWeek).toBe(0);
     await expect(

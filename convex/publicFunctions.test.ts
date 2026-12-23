@@ -195,6 +195,8 @@ function buildArgs(
           "or add the target's own value to the strings in seedPerson(). If it " +
           "is only ever saved or displayed, add it to HARMLESS_TEXT.",
       );
+    default:
+      throw new Error(`Teach buildArgs() to fill in ${JSON.stringify(json)}.`);
   }
 }
 
