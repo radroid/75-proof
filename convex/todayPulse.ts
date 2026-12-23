@@ -1,4 +1,5 @@
 import { query } from "./_generated/server";
+import { dailyLogOn } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
 import { Id } from "./_generated/dataModel";
 import { HABIT_CATEGORY_LABELS } from "./lib/habitCategories";
@@ -126,12 +127,7 @@ export const getTodayPulse = query({
           (h) => entryMap.get(String(h._id))?.completed === true
         );
       } else {
-        const log = await ctx.db
-          .query("dailyLogs")
-          .withIndex("by_date", (q) =>
-            q.eq("userId", user._id).eq("date", today)
-          )
-          .unique();
+        const log = await dailyLogOn(ctx, user._id, today);
         youCompleteToday = log?.allRequirementsMet === true;
       }
     }
@@ -207,12 +203,7 @@ export const getTodayPulse = query({
         friendCompleteToday = allDone;
         if (allDone) friendsCompleteToday += 1;
       } else {
-        const log = await ctx.db
-          .query("dailyLogs")
-          .withIndex("by_date", (q) =>
-            q.eq("userId", friendId).eq("date", today)
-          )
-          .unique();
+        const log = await dailyLogOn(ctx, friendId, today);
         if (log) {
           const completedCats = new Set<string>();
           if (log.workout1 || log.outdoorWorkoutCompleted) {

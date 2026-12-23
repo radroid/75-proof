@@ -57,7 +57,11 @@ export const getPersonalFeed = query({
       .order("desc")
       .take(50);
 
-    return activities;
+    // Lines saved on someone else's challenge aren't this person's activity.
+    const challenges = await Promise.all(
+      activities.map((activity) => ctx.db.get(activity.challengeId)),
+    );
+    return activities.filter((_, i) => challenges[i]?.userId === user._id);
   },
 });
 
@@ -92,7 +96,7 @@ export const getFriendsFeed = query({
       if (friendIdSet.has(String(activity.userId))) {
         const challenge = await ctx.db.get(activity.challengeId);
         if (
-          challenge &&
+          challenge?.userId === activity.userId &&
           (challenge.visibility === "public" ||
             challenge.visibility === "friends")
         ) {
@@ -118,34 +122,13 @@ export const getFriendsFeed = query({
   },
 });
 
+/**
+ * Always empty. No screen asks for it, but it stays callable for installed
+ * versions that might.
+ */
 export const getPublicFeed = query({
   args: {},
-  handler: async (ctx) => {
-    const allActivities = await ctx.db
-      .query("activityFeed")
-      .order("desc")
-      .take(100);
-
-    const publicActivities = [];
-    for (const activity of allActivities) {
-      if (activity.backfilled) continue;
-      const challenge = await ctx.db.get(activity.challengeId);
-      if (challenge && challenge.visibility === "public") {
-        const user = await ctx.db.get(activity.userId);
-        publicActivities.push({
-          ...activity,
-          user: user
-            ? {
-                displayName: user.displayName,
-                avatarUrl: user.avatarUrl,
-              }
-            : null,
-        });
-      }
-    }
-
-    return publicActivities.slice(0, 30);
-  },
+  handler: async () => [],
 });
 
 export const getFriendProgress = query({
@@ -256,7 +239,9 @@ export const getFriendProgress = query({
             },
             challenge: {
               currentDay: showDayNumber ? activeChallenge.currentDay : null,
-              startDate: activeChallenge.startDate,
+              // Blank because it gives the day number away. Installed versions
+              // expect a string.
+              startDate: showDayNumber ? activeChallenge.startDate : "",
               daysTotal: activeChallenge.daysTotal ?? 75,
               isHabitTracker: activeChallenge.isHabitTracker === true,
             },

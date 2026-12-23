@@ -5,7 +5,8 @@ import {
   internalQuery,
 } from "./_generated/server";
 import { internal } from "./_generated/api";
-import { Doc, Id } from "./_generated/dataModel";
+import { Id } from "./_generated/dataModel";
+import { dailyLogOn } from "./lib/access";
 import { getTodayInTimezone } from "./lib/dayCalculation";
 
 /**
@@ -218,12 +219,7 @@ export const isDayAlreadyComplete = internalQuery({
       }
     }
 
-    const log: Doc<"dailyLogs"> | null = await ctx.db
-      .query("dailyLogs")
-      .withIndex("by_date", (q) =>
-        q.eq("userId", args.userId).eq("date", args.localDate)
-      )
-      .unique();
+    const log = await dailyLogOn(ctx, args.userId, args.localDate);
     return !!log?.allRequirementsMet;
   },
 });

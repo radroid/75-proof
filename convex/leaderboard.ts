@@ -91,6 +91,8 @@ export const getFriendsLeaderboard = query({
         const lastWeekDays = new Set<string>();
         for (const a of activities) {
           if (a.type !== "day_completed") continue;
+          const challenge = await ctx.db.get(a.challengeId);
+          if (challenge?.userId !== participantId) continue;
           const key = dateKey(a.createdAt);
           if (a.createdAt >= thisWeekStartIso) {
             thisWeekDays.add(key);

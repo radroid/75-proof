@@ -2,6 +2,8 @@ import { v } from "convex/values";
 import { mutation, query, internalQuery } from "./_generated/server";
 import { Doc } from "./_generated/dataModel";
 import { normalizeIdentityStatement } from "./lib/identityStatement";
+import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
+import { ownUser, requireOwnChallenge } from "./lib/access";
 
 export const getCurrentUser = query({
   args: {},
@@ -21,17 +23,15 @@ export const getCurrentUser = query({
 export const getUser = query({
   args: { clerkId: v.string() },
   handler: async (ctx, args) => {
-    return await ctx.db
-      .query("users")
-      .withIndex("by_clerk_id", (q) => q.eq("clerkId", args.clerkId))
-      .unique();
+    const user = await getAuthenticatedUserOrNull(ctx);
+    return user?.clerkId === args.clerkId ? user : null;
   },
 });
 
 export const getUserById = query({
   args: { userId: v.id("users") },
   handler: async (ctx, args) => {
-    return await ctx.db.get(args.userId);
+    return await ownUser(ctx, args.userId);
   },
 });
 
@@ -180,19 +180,8 @@ export const setCurrentChallenge = mutation({
     challengeId: v.optional(v.id("challenges")),
   },
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) {
-      throw new Error("Not authenticated");
-    }
-
-    const user = await ctx.db
-      .query("users")
-      .withIndex("by_clerk_id", (q) => q.eq("clerkId", identity.subject))
-      .unique();
-
-    if (!user) {
-      throw new Error("User not found");
-    }
+    const user = await getAuthenticatedUser(ctx);
+    if (args.challengeId) await requireOwnChallenge(ctx, args.challengeId);
 
     await ctx.db.patch(user._id, {
       currentChallengeId: args.challengeId,

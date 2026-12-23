@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
+import { ownChallenge } from "./lib/access";
 import { normalizeIdentityStatement } from "./lib/identityStatement";
 
 const habitValidator = v.object({
@@ -50,7 +51,7 @@ export const completeOnboarding = mutation({
 
     // Check no active challenge
     if (user.currentChallengeId) {
-      const existing = await ctx.db.get(user.currentChallengeId);
+      const existing = await ownChallenge(ctx, user.currentChallengeId);
       if (existing && existing.status === "active") {
         throw new Error("User already has an active challenge");
       }

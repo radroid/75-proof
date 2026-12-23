@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
+import { canSeeActivity } from "./lib/access";
 
 const MAX_EMOJI_LEN = 16;
 // Notification body cap — push services silently truncate far-longer
@@ -35,7 +36,9 @@ export const toggleReaction = mutation({
     const emoji = normalizeEmoji(args.emoji);
 
     const activity = await ctx.db.get(args.activityId);
-    if (!activity) throw new Error("Activity not found");
+    if (!activity || !(await canSeeActivity(ctx, user, activity))) {
+      throw new Error("Activity not found");
+    }
 
     const existing = await ctx.db
       .query("feedReactions")
@@ -98,8 +101,15 @@ export const getReactionsForActivities = query({
   handler: async (ctx, args): Promise<Record<string, ReactionSummary[]>> => {
     const user = await getAuthenticatedUserOrNull(ctx);
     const result: Record<string, ReactionSummary[]> = {};
+    if (!user) return result;
 
     for (const activityId of args.activityIds) {
+      const activity = await ctx.db.get(activityId);
+      if (!activity || !(await canSeeActivity(ctx, user, activity))) {
+        result[String(activityId)] = [];
+        continue;
+      }
+
       const rows = await ctx.db
         .query("feedReactions")
         .withIndex("by_activity", (q) => q.eq("activityId", activityId))
@@ -109,7 +119,7 @@ export const getReactionsForActivities = query({
       const mine = new Set<string>();
       for (const r of rows) {
         counts.set(r.emoji, (counts.get(r.emoji) ?? 0) + 1);
-        if (user && String(r.userId) === String(user._id)) mine.add(r.emoji);
+        if (String(r.userId) === String(user._id)) mine.add(r.emoji);
       }
 
       const summary: ReactionSummary[] = [];

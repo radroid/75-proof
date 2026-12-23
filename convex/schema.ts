@@ -239,6 +239,9 @@ export default defineSchema({
     readingMinutes: v.number(), // goal: 10 pages ~= 20 min
     progressPhotoId: v.optional(v.id("_storage")),
     progressPhotoThumbId: v.optional(v.id("_storage")),
+    // Set when the photo was attached right after its upload, which shows the
+    // log's owner uploaded it. Unset on logs from before that was checked.
+    photoAttachedFresh: v.optional(v.boolean()),
 
     // Computed
     allRequirementsMet: v.boolean(),
@@ -253,7 +256,9 @@ export default defineSchema({
     .index("by_challenge", ["challengeId"])
     .index("by_user", ["userId"])
     .index("by_challenge_day", ["challengeId", "dayNumber"])
-    .index("by_date", ["userId", "date"]),
+    .index("by_date", ["userId", "date"])
+    .index("by_progress_photo", ["progressPhotoId"])
+    .index("by_progress_photo_thumb", ["progressPhotoThumbId"]),
 
   // Friend relationships
   friendships: defineTable({

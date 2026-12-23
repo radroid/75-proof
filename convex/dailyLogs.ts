@@ -1,9 +1,18 @@
 import { v, ConvexError } from "convex/values";
-import { mutation, query, MutationCtx } from "./_generated/server";
-import { Id } from "./_generated/dataModel";
+import { mutation, query, MutationCtx, QueryCtx } from "./_generated/server";
+import { Doc, Id } from "./_generated/dataModel";
+import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
+import {
+  dailyLogOn,
+  ownChallenge,
+  ownUser,
+  refile,
+  requireOwnChallenge,
+} from "./lib/access";
 import {
   getTodayInTimezone,
   computeDayNumber,
+  getDateForDay,
   isDayEditable,
 } from "./lib/dayCalculation";
 
@@ -31,17 +40,11 @@ const workoutValidator = v.object({
 });
 
 /** Validate that the given day is still within the edit window. Throws ConvexError if not. */
-async function validateEditWindow(
-  ctx: MutationCtx,
-  challengeId: Id<"challenges">,
+function validateEditWindow(
+  challenge: Doc<"challenges">,
   dayNumber: number,
   userTimezone: string
 ) {
-  const challenge = await ctx.db.get(challengeId);
-  if (!challenge) {
-    throw new Error("Challenge not found");
-  }
-
   const todayStr = getTodayInTimezone(userTimezone);
   const todayDayNumber = computeDayNumber(challenge.startDate, todayStr);
 
@@ -53,12 +56,82 @@ async function validateEditWindow(
   }
 }
 
+const PHOTO_ATTACH_WINDOW_MS = 60 * 60 * 1000;
+
+/** Every log with this photo, as the photo itself or its thumbnail. */
+async function logsWithPhoto(
+  ctx: QueryCtx,
+  storageId: Id<"_storage">,
+): Promise<Doc<"dailyLogs">[]> {
+  const asPhoto = await ctx.db
+    .query("dailyLogs")
+    .withIndex("by_progress_photo", (q) => q.eq("progressPhotoId", storageId))
+    .collect();
+  const asThumb = await ctx.db
+    .query("dailyLogs")
+    .withIndex("by_progress_photo_thumb", (q) =>
+      q.eq("progressPhotoThumbId", storageId),
+    )
+    .collect();
+  return [...asPhoto, ...asThumb];
+}
+
+/** Whether every one of these logs is in a challenge of this user's. */
+async function allOwnLogs(
+  ctx: QueryCtx,
+  user: Doc<"users">,
+  logs: Doc<"dailyLogs">[],
+): Promise<boolean> {
+  const challenges = await Promise.all(
+    logs.map((log) => ctx.db.get(log.challengeId)),
+  );
+  return challenges.every((challenge) => challenge?.userId === user._id);
+}
+
+/**
+ * A link to the photo, if the user can be shown to have uploaded it. Knowing a
+ * storage id proves nothing: older versions gave them out and let anyone put
+ * one on their own log.
+ */
+async function ownPhotoUrl(
+  ctx: QueryCtx,
+  user: Doc<"users">,
+  storageId: Id<"_storage">,
+): Promise<string | null> {
+  const logs = await logsWithPhoto(ctx, storageId);
+  return logs.some((log) => log.photoAttachedFresh) &&
+    (await allOwnLogs(ctx, user, logs))
+    ? await ctx.storage.getUrl(storageId)
+    : null;
+}
+
+/**
+ * Refuses a photo that may be someone else's: one on another person's log, or
+ * a file that wasn't uploaded just now, such as a photo its owner has replaced.
+ * Clients attach a photo as soon as it has uploaded.
+ */
+async function requireFreshUpload(
+  ctx: MutationCtx,
+  user: Doc<"users">,
+  storageId: Id<"_storage">,
+) {
+  const file = await ctx.db.system.get(storageId);
+  if (
+    !file ||
+    file._creationTime < Date.now() - PHOTO_ATTACH_WINDOW_MS ||
+    !(await allOwnLogs(ctx, user, await logsWithPhoto(ctx, storageId)))
+  ) {
+    throw new Error("Photo not found");
+  }
+}
+
 export const getDailyLog = query({
   args: {
     challengeId: v.id("challenges"),
     dayNumber: v.number(),
   },
   handler: async (ctx, args) => {
+    if (!(await ownChallenge(ctx, args.challengeId))) return null;
     return await ctx.db
       .query("dailyLogs")
       .withIndex("by_challenge_day", (q) =>
@@ -74,18 +147,15 @@ export const getDailyLogByDate = query({
     date: v.string(),
   },
   handler: async (ctx, args) => {
-    return await ctx.db
-      .query("dailyLogs")
-      .withIndex("by_date", (q) =>
-        q.eq("userId", args.userId).eq("date", args.date)
-      )
-      .unique();
+    const user = await ownUser(ctx, args.userId);
+    return user ? await dailyLogOn(ctx, user._id, args.date) : null;
   },
 });
 
 export const getChallengeLogs = query({
   args: { challengeId: v.id("challenges") },
   handler: async (ctx, args) => {
+    if (!(await ownChallenge(ctx, args.challengeId))) return [];
     return await ctx.db
       .query("dailyLogs")
       .withIndex("by_challenge", (q) => q.eq("challengeId", args.challengeId))
@@ -110,8 +180,13 @@ export const createOrUpdateDailyLog = mutation({
     progressPhotoThumbId: v.optional(v.id("_storage")),
   },
   handler: async (ctx, args) => {
+    const { user, challenge } = await requireOwnChallenge(
+      ctx,
+      args.challengeId,
+      args.userId,
+    );
     if (args.userTimezone) {
-      await validateEditWindow(ctx, args.challengeId, args.dayNumber, args.userTimezone);
+      validateEditWindow(challenge, args.dayNumber, args.userTimezone);
     }
 
     const existingLog = await ctx.db
@@ -120,6 +195,17 @@ export const createOrUpdateDailyLog = mutation({
         q.eq("challengeId", args.challengeId).eq("dayNumber", args.dayNumber)
       )
       .unique();
+
+    const newPhotoId =
+      args.progressPhotoId !== existingLog?.progressPhotoId
+        ? args.progressPhotoId
+        : undefined;
+    const newThumbId =
+      args.progressPhotoThumbId !== existingLog?.progressPhotoThumbId
+        ? args.progressPhotoThumbId
+        : undefined;
+    if (newPhotoId) await requireFreshUpload(ctx, user, newPhotoId);
+    if (newThumbId) await requireFreshUpload(ctx, user, newThumbId);
 
     // Calculate if outdoor workout is completed
     const workout1 = args.workout1 ?? existingLog?.workout1;
@@ -132,8 +218,13 @@ export const createOrUpdateDailyLog = mutation({
     const noAlcohol = args.noAlcohol ?? existingLog?.noAlcohol ?? false;
     const waterIntakeOz = args.waterIntakeOz ?? existingLog?.waterIntakeOz ?? 0;
     const readingMinutes = args.readingMinutes ?? existingLog?.readingMinutes ?? 0;
-    const progressPhotoId = args.progressPhotoId ?? existingLog?.progressPhotoId;
-    const progressPhotoThumbId = args.progressPhotoThumbId ?? existingLog?.progressPhotoThumbId;
+    const progressPhotoId = newPhotoId ?? existingLog?.progressPhotoId;
+    // A new photo never keeps the old one's thumbnail.
+    const progressPhotoThumbId =
+      newThumbId ?? (newPhotoId ? undefined : existingLog?.progressPhotoThumbId);
+    const photoAttachedFresh = newPhotoId
+      ? true
+      : existingLog?.photoAttachedFresh;
 
     const workout1Complete =
       workout1 !== undefined && workout1.durationMinutes >= 45;
@@ -153,6 +244,7 @@ export const createOrUpdateDailyLog = mutation({
     if (existingLog) {
       // Update existing log
       await ctx.db.patch(existingLog._id, {
+        ...refile(existingLog, challenge, args.date),
         workout1: args.workout1 ?? existingLog.workout1,
         workout2: args.workout2 ?? existingLog.workout2,
         outdoorWorkoutCompleted,
@@ -162,6 +254,7 @@ export const createOrUpdateDailyLog = mutation({
         readingMinutes,
         progressPhotoId,
         progressPhotoThumbId,
+        photoAttachedFresh,
         allRequirementsMet,
         completedAt: allRequirementsMet ? new Date().toISOString() : undefined,
       });
@@ -171,7 +264,7 @@ export const createOrUpdateDailyLog = mutation({
       // Create new log
       const logId = await ctx.db.insert("dailyLogs", {
         challengeId: args.challengeId,
-        userId: args.userId,
+        userId: challenge.userId,
         dayNumber: args.dayNumber,
         date: args.date,
         workout1: args.workout1,
@@ -181,8 +274,9 @@ export const createOrUpdateDailyLog = mutation({
         noAlcohol: args.noAlcohol ?? false,
         waterIntakeOz: args.waterIntakeOz ?? 0,
         readingMinutes: args.readingMinutes ?? 0,
-        progressPhotoId: args.progressPhotoId,
-        progressPhotoThumbId: args.progressPhotoThumbId,
+        progressPhotoId,
+        progressPhotoThumbId,
+        photoAttachedFresh,
         allRequirementsMet,
         completedAt: allRequirementsMet ? new Date().toISOString() : undefined,
       });
@@ -198,6 +292,8 @@ export const markDayComplete = mutation({
     dayNumber: v.number(),
   },
   handler: async (ctx, args) => {
+    const { challenge } = await requireOwnChallenge(ctx, args.challengeId);
+
     const log = await ctx.db
       .query("dailyLogs")
       .withIndex("by_challenge_day", (q) =>
@@ -213,18 +309,13 @@ export const markDayComplete = mutation({
       throw new Error("Not all requirements are met for this day");
     }
 
-    const challenge = await ctx.db.get(args.challengeId);
-    if (!challenge) {
-      throw new Error("Challenge not found");
-    }
-
     // Create activity feed entry describing the day, or just the day number
     // for endless habit trackers.
     const message = challenge.isHabitTracker
       ? `Completed Day ${args.dayNumber}!`
       : `Completed Day ${args.dayNumber} of ${challenge.daysTotal ?? 75}!`;
     await ctx.db.insert("activityFeed", {
-      userId: log.userId,
+      userId: challenge.userId,
       type: "day_completed",
       challengeId: args.challengeId,
       dayNumber: args.dayNumber,
@@ -246,8 +337,13 @@ export const updateWaterIntake = mutation({
     userTimezone: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    const { challenge } = await requireOwnChallenge(
+      ctx,
+      args.challengeId,
+      args.userId,
+    );
     if (args.userTimezone) {
-      await validateEditWindow(ctx, args.challengeId, args.dayNumber, args.userTimezone);
+      validateEditWindow(challenge, args.dayNumber, args.userTimezone);
     }
 
     const existingLog = await ctx.db
@@ -259,13 +355,14 @@ export const updateWaterIntake = mutation({
 
     if (existingLog) {
       await ctx.db.patch(existingLog._id, {
+        ...refile(existingLog, challenge, args.date),
         waterIntakeOz: args.waterIntakeOz,
       });
       return existingLog._id;
     } else {
       return await ctx.db.insert("dailyLogs", {
         challengeId: args.challengeId,
-        userId: args.userId,
+        userId: challenge.userId,
         dayNumber: args.dayNumber,
         date: args.date,
         waterIntakeOz: args.waterIntakeOz,
@@ -279,20 +376,28 @@ export const updateWaterIntake = mutation({
   },
 });
 
-export const generateUploadUrl = mutation(async (ctx) => {
-  return await ctx.storage.generateUploadUrl();
+export const generateUploadUrl = mutation({
+  args: {},
+  handler: async (ctx) => {
+    await getAuthenticatedUser(ctx);
+    return await ctx.storage.generateUploadUrl();
+  },
 });
 
 export const getProgressPhotoUrl = query({
   args: { storageId: v.id("_storage") },
   handler: async (ctx, args) => {
-    return await ctx.storage.getUrl(args.storageId);
+    const user = await getAuthenticatedUserOrNull(ctx);
+    if (!user) return null;
+    return await ownPhotoUrl(ctx, user, args.storageId);
   },
 });
 
 export const getProgressPhotos = query({
   args: { challengeId: v.id("challenges") },
   handler: async (ctx, args) => {
+    const user = await getAuthenticatedUserOrNull(ctx);
+    if (!user || !(await ownChallenge(ctx, args.challengeId))) return [];
     const logs = await ctx.db
       .query("dailyLogs")
       .withIndex("by_challenge", (q) => q.eq("challengeId", args.challengeId))
@@ -301,10 +406,10 @@ export const getProgressPhotos = query({
     const photosWithUrls = [];
     for (const log of logs) {
       if (log.progressPhotoId) {
-        const url = await ctx.storage.getUrl(log.progressPhotoId);
+        const url = await ownPhotoUrl(ctx, user, log.progressPhotoId);
         if (url) {
           const thumbUrl = log.progressPhotoThumbId
-            ? await ctx.storage.getUrl(log.progressPhotoThumbId)
+            ? await ownPhotoUrl(ctx, user, log.progressPhotoThumbId)
             : null;
           photosWithUrls.push({
             dayNumber: log.dayNumber,
@@ -328,8 +433,9 @@ export const clearWorkout = mutation({
     userTimezone: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    const { challenge } = await requireOwnChallenge(ctx, args.challengeId);
     if (args.userTimezone) {
-      await validateEditWindow(ctx, args.challengeId, args.dayNumber, args.userTimezone);
+      validateEditWindow(challenge, args.dayNumber, args.userTimezone);
     }
 
     const existingLog = await ctx.db
@@ -347,6 +453,11 @@ export const clearWorkout = mutation({
       (workout1?.isOutdoor ?? false) || (workout2?.isOutdoor ?? false);
 
     await ctx.db.patch(existingLog._id, {
+      ...refile(
+        existingLog,
+        challenge,
+        getDateForDay(challenge.startDate, args.dayNumber),
+      ),
       ...(args.workoutNumber === 1 ? { workout1: undefined } : { workout2: undefined }),
       outdoorWorkoutCompleted,
       allRequirementsMet: false,
@@ -367,8 +478,13 @@ export const quickLogWorkout = mutation({
     userTimezone: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    const { challenge } = await requireOwnChallenge(
+      ctx,
+      args.challengeId,
+      args.userId,
+    );
     if (args.userTimezone) {
-      await validateEditWindow(ctx, args.challengeId, args.dayNumber, args.userTimezone);
+      validateEditWindow(challenge, args.dayNumber, args.userTimezone);
     }
 
     const existingLog = await ctx.db
@@ -412,6 +528,7 @@ export const quickLogWorkout = mutation({
         existingLog.progressPhotoId !== undefined;
 
       await ctx.db.patch(existingLog._id, {
+        ...refile(existingLog, challenge, args.date),
         [workoutField]: workoutData,
         outdoorWorkoutCompleted,
         allRequirementsMet,
@@ -421,7 +538,7 @@ export const quickLogWorkout = mutation({
     } else {
       return await ctx.db.insert("dailyLogs", {
         challengeId: args.challengeId,
-        userId: args.userId,
+        userId: challenge.userId,
         dayNumber: args.dayNumber,
         date: args.date,
         [workoutField]: workoutData,

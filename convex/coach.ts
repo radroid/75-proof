@@ -8,7 +8,7 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from "./_generated/server";
-import { api, internal } from "./_generated/api";
+import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { firstNameFrom } from "./lib/displayName";
 import { MEMORY_BIO_CHAR_CAP } from "./lib/coachConstants";
@@ -746,12 +746,8 @@ export const recordExport = internalMutation({
   },
 });
 
-/**
- * Resolve the calling Clerk user to a Convex userId. Public so the
- * /api/coach/export route can authenticate via Convex auth and then
- * fan out the internal calls.
- */
-export const resolveSelfUserId = query({
+/** Internal: resolve the calling Clerk user to a Convex userId. */
+export const resolveSelfUserId = internalQuery({
   args: {},
   handler: async (ctx): Promise<Id<"users"> | null> => {
     const identity = await ctx.auth.getUserIdentity();
@@ -799,7 +795,7 @@ export const exportSnapshot = action({
     if (!identity) throw new Error("Not authenticated");
 
     const userId: Id<"users"> | null = await ctx.runQuery(
-      api.coach.resolveSelfUserId,
+      internal.coach.resolveSelfUserId,
       {},
     );
     if (!userId) throw new Error("User not found");
