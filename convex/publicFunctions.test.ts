@@ -257,7 +257,8 @@ async function seedPerson(
   return await t.run(async (ctx) => {
     const users = await ctx.db.insert("users", {
       clerkId: `clerk_${name}`,
-      displayName: name,
+      // An address, so a function that sends the stored name as it is fails.
+      displayName: `${name}.${mark}@${name}-mail.test`,
       onboardingComplete: true,
       hasSeenTutorial: false,
       longestStreak: 9,
@@ -683,6 +684,56 @@ describe("every public function", () => {
         real.answer,
         `${fn.name} answers differently when the ids are real. ${FIX}`,
       ).toBe(gone.answer);
+    });
+  });
+
+  // Some accounts are named after an email address. People they share
+  // everything with may be told a name, but only the one from nameForOthers().
+  describe.each(["accepted", "pending"] as const)("with an %s friendship", (status) => {
+    test.each(checked)("$name never passes on an email address as a name", async (fn) => {
+      for (const asked of ["target", "caller"] as const) {
+        const t = convexTest(schema, modules);
+        const target = await seedPerson(t, "target", "SECRET", "public");
+        const own = await seedPerson(t, "stranger", "own", "public");
+        const [from, to] = asked === "target" ? [own, target] : [target, own];
+        await t.run(async (ctx) => {
+          await ctx.db.insert("friendships", {
+            userId: from.ids.users as Id<"users">,
+            friendId: to.ids.users as Id<"users">,
+            status,
+            createdAt: DAY,
+          });
+          await ctx.db.insert("nudges", {
+            fromUserId: target.ids.users as Id<"users">,
+            toUserId: own.ids.users as Id<"users">,
+            createdAt: new Date().toISOString(),
+          });
+        });
+        const as = t.withIdentity({ subject: "clerk_stranger" });
+        const args = buildArgs(fn.args, target) as Record<string, never>;
+        let answer: unknown;
+        try {
+          if (fn.kind === "query") {
+            answer = await as.query(makeFunctionReference<"query">(fn.name), args);
+          } else if (fn.kind === "mutation") {
+            answer = await as.mutation(makeFunctionReference<"mutation">(fn.name), args);
+          } else {
+            answer = await as.action(makeFunctionReference<"action">(fn.name), args);
+          }
+        } catch (error) {
+          answer = String(error);
+        }
+        expect(JSON.stringify(answer) ?? "", `${fn.name}: use nameForOthers()`).not.toMatch(
+          /target-mail/i,
+        );
+        // What runs later, such as a notification, reaches the other person.
+        const scheduled = await t.run(async (ctx) =>
+          (await ctx.db.system.query("_scheduled_functions").collect()).map((job) => job.args),
+        );
+        expect(JSON.stringify(scheduled), `${fn.name}: use nameForOthers()`).not.toMatch(
+          /stranger-mail|target-mail/i,
+        );
+      }
     });
   });
 

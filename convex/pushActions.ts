@@ -5,6 +5,7 @@ import webpush from "web-push";
 import { ActionCtx, internalAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { Doc, Id } from "./_generated/dataModel";
+import { nameForOthers } from "./lib/displayName";
 
 /**
  * Initialize web-push with the VAPID keys from the Convex environment.
@@ -449,7 +450,7 @@ export const sendNudgePush = internalAction({
     }
 
     return await fanOutPush(ctx, args.toUserId, (platform) =>
-      buildNudgePayload(fromUser.displayName, args.fromUserId, platform)
+      buildNudgePayload(nameForOthers(fromUser), args.fromUserId, platform)
     );
   },
 });
@@ -494,7 +495,7 @@ export const sendReactionPush = internalAction({
 
     return await fanOutPush(ctx, args.toUserId, (platform) =>
       buildReactionPayload(
-        fromUser.displayName,
+        nameForOthers(fromUser),
         args.fromUserId,
         args.emoji,
         args.activityLabel,

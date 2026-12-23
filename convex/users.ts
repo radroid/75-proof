@@ -4,6 +4,7 @@ import { Doc } from "./_generated/dataModel";
 import { normalizeIdentityStatement } from "./lib/identityStatement";
 import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
 import { ownUser, requireOwnChallenge } from "./lib/access";
+import { nameFromSignIn } from "./lib/displayName";
 
 export const getCurrentUser = query({
   args: {},
@@ -62,19 +63,9 @@ export const createOrGetUser = mutation({
       ) {
         updates.avatarUrl = identity.pictureUrl;
       }
-      // Only refresh displayName if the user hasn't customized it away from
-      // the original Clerk-derived value — we don't want to clobber a name
-      // they explicitly edited via settings. Heuristic: only patch when the
-      // stored name is empty or still matches the prior Clerk shape (name
-      // or email), and Clerk now reports a non-empty name.
-      const clerkName = identity.name ?? identity.email;
-      if (
-        clerkName &&
-        (!existingUser.displayName ||
-          existingUser.displayName === identity.email) &&
-        clerkName !== existingUser.displayName
-      ) {
-        updates.displayName = clerkName;
+      // A name is theirs to change in settings, so only fill in a missing one.
+      if (!existingUser.displayName.trim()) {
+        updates.displayName = nameFromSignIn(identity);
       }
       if (Object.keys(updates).length > 0) {
         await ctx.db.patch(existingUser._id, updates);
@@ -85,7 +76,7 @@ export const createOrGetUser = mutation({
     // Create new user with default preferences
     const userId = await ctx.db.insert("users", {
       clerkId: identity.subject,
-      displayName: identity.name ?? identity.email ?? "User",
+      displayName: nameFromSignIn(identity),
       avatarUrl: identity.pictureUrl,
       preferences: {
         timezone: "America/New_York",

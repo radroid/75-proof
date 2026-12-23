@@ -3,6 +3,7 @@ import { mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
 import { areFriends } from "./lib/access";
+import { nameForOthers } from "./lib/displayName";
 
 const RATE_LIMIT_HOURS = 20;
 
@@ -108,7 +109,7 @@ export const getIncomingNudges = query({
           createdAt: row.createdAt,
           from: {
             _id: from._id,
-            displayName: from.displayName,
+            displayName: nameForOthers(from),
             avatarUrl: from.avatarUrl,
           },
         };
