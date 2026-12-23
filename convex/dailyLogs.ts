@@ -58,63 +58,71 @@ function validateEditWindow(
 
 const PHOTO_ATTACH_WINDOW_MS = 60 * 60 * 1000;
 
-/**
- * The owners of every challenge with this photo on a log. A storage id carries
- * no owner and says nothing about who sent it, so this is the only evidence of
- * whose photo it is. More than one owner means nobody can prove it's theirs.
- */
-async function photoOwners(
+/** Every log with this photo, as the photo itself or its thumbnail. */
+async function logsWithPhoto(
   ctx: QueryCtx,
   storageId: Id<"_storage">,
-): Promise<Set<Id<"users"> | undefined>> {
-  const logs = [
-    ...(await ctx.db
-      .query("dailyLogs")
-      .withIndex("by_progress_photo", (q) => q.eq("progressPhotoId", storageId))
-      .collect()),
-    ...(await ctx.db
-      .query("dailyLogs")
-      .withIndex("by_progress_photo_thumb", (q) =>
-        q.eq("progressPhotoThumbId", storageId),
-      )
-      .collect()),
-  ];
+): Promise<Doc<"dailyLogs">[]> {
+  const asPhoto = await ctx.db
+    .query("dailyLogs")
+    .withIndex("by_progress_photo", (q) => q.eq("progressPhotoId", storageId))
+    .collect();
+  const asThumb = await ctx.db
+    .query("dailyLogs")
+    .withIndex("by_progress_photo_thumb", (q) =>
+      q.eq("progressPhotoThumbId", storageId),
+    )
+    .collect();
+  return [...asPhoto, ...asThumb];
+}
+
+/** Whether every one of these logs is in a challenge of this user's. */
+async function allOwnLogs(
+  ctx: QueryCtx,
+  user: Doc<"users">,
+  logs: Doc<"dailyLogs">[],
+): Promise<boolean> {
   const challenges = await Promise.all(
     logs.map((log) => ctx.db.get(log.challengeId)),
   );
-  return new Set(challenges.map((challenge) => challenge?.userId));
+  return challenges.every((challenge) => challenge?.userId === user._id);
 }
 
-/** A link to the photo, if it is on the user's logs and nobody else's. */
+/**
+ * A link to the photo, if the user can be shown to have uploaded it. Knowing a
+ * storage id proves nothing: older versions gave them out and let anyone put
+ * one on their own log.
+ */
 async function ownPhotoUrl(
   ctx: QueryCtx,
   user: Doc<"users">,
   storageId: Id<"_storage">,
 ): Promise<string | null> {
-  const owners = await photoOwners(ctx, storageId);
-  return owners.size === 1 && owners.has(user._id)
+  const logs = await logsWithPhoto(ctx, storageId);
+  return logs.some((log) => log.photoAttachedFresh) &&
+    (await allOwnLogs(ctx, user, logs))
     ? await ctx.storage.getUrl(storageId)
     : null;
 }
 
 /**
  * Refuses a photo that may be someone else's: one on another person's log, or
- * an older file on nobody's, such as a photo its owner has replaced. Clients
- * attach a photo as soon as it has uploaded.
+ * a file that wasn't uploaded just now, such as a photo its owner has replaced.
+ * Clients attach a photo as soon as it has uploaded.
  */
-async function requireAttachablePhoto(
+async function requireFreshUpload(
   ctx: MutationCtx,
   user: Doc<"users">,
-  storageId: Id<"_storage"> | undefined,
-  current: Id<"_storage"> | undefined,
+  storageId: Id<"_storage">,
 ) {
-  if (!storageId || storageId === current) return;
-  const owners = await photoOwners(ctx, storageId);
-  if (owners.size === 1 && owners.has(user._id)) return;
   const file = await ctx.db.system.get(storageId);
-  const justUploaded =
-    file !== null && file._creationTime > Date.now() - PHOTO_ATTACH_WINDOW_MS;
-  if (owners.size > 0 || !justUploaded) throw new Error("Photo not found");
+  if (
+    !file ||
+    file._creationTime < Date.now() - PHOTO_ATTACH_WINDOW_MS ||
+    !(await allOwnLogs(ctx, user, await logsWithPhoto(ctx, storageId)))
+  ) {
+    throw new Error("Photo not found");
+  }
 }
 
 export const getDailyLog = query({
@@ -188,18 +196,16 @@ export const createOrUpdateDailyLog = mutation({
       )
       .unique();
 
-    await requireAttachablePhoto(
-      ctx,
-      user,
-      args.progressPhotoId,
-      existingLog?.progressPhotoId,
-    );
-    await requireAttachablePhoto(
-      ctx,
-      user,
-      args.progressPhotoThumbId,
-      existingLog?.progressPhotoThumbId,
-    );
+    const newPhotoId =
+      args.progressPhotoId !== existingLog?.progressPhotoId
+        ? args.progressPhotoId
+        : undefined;
+    const newThumbId =
+      args.progressPhotoThumbId !== existingLog?.progressPhotoThumbId
+        ? args.progressPhotoThumbId
+        : undefined;
+    if (newPhotoId) await requireFreshUpload(ctx, user, newPhotoId);
+    if (newThumbId) await requireFreshUpload(ctx, user, newThumbId);
 
     // Calculate if outdoor workout is completed
     const workout1 = args.workout1 ?? existingLog?.workout1;
@@ -212,8 +218,13 @@ export const createOrUpdateDailyLog = mutation({
     const noAlcohol = args.noAlcohol ?? existingLog?.noAlcohol ?? false;
     const waterIntakeOz = args.waterIntakeOz ?? existingLog?.waterIntakeOz ?? 0;
     const readingMinutes = args.readingMinutes ?? existingLog?.readingMinutes ?? 0;
-    const progressPhotoId = args.progressPhotoId ?? existingLog?.progressPhotoId;
-    const progressPhotoThumbId = args.progressPhotoThumbId ?? existingLog?.progressPhotoThumbId;
+    const progressPhotoId = newPhotoId ?? existingLog?.progressPhotoId;
+    // A new photo never keeps the old one's thumbnail.
+    const progressPhotoThumbId =
+      newThumbId ?? (newPhotoId ? undefined : existingLog?.progressPhotoThumbId);
+    const photoAttachedFresh = newPhotoId
+      ? true
+      : existingLog?.photoAttachedFresh;
 
     const workout1Complete =
       workout1 !== undefined && workout1.durationMinutes >= 45;
@@ -243,6 +254,7 @@ export const createOrUpdateDailyLog = mutation({
         readingMinutes,
         progressPhotoId,
         progressPhotoThumbId,
+        photoAttachedFresh,
         allRequirementsMet,
         completedAt: allRequirementsMet ? new Date().toISOString() : undefined,
       });
@@ -262,8 +274,9 @@ export const createOrUpdateDailyLog = mutation({
         noAlcohol: args.noAlcohol ?? false,
         waterIntakeOz: args.waterIntakeOz ?? 0,
         readingMinutes: args.readingMinutes ?? 0,
-        progressPhotoId: args.progressPhotoId,
-        progressPhotoThumbId: args.progressPhotoThumbId,
+        progressPhotoId,
+        progressPhotoThumbId,
+        photoAttachedFresh,
         allRequirementsMet,
         completedAt: allRequirementsMet ? new Date().toISOString() : undefined,
       });
@@ -363,9 +376,12 @@ export const updateWaterIntake = mutation({
   },
 });
 
-export const generateUploadUrl = mutation(async (ctx) => {
-  await getAuthenticatedUser(ctx);
-  return await ctx.storage.generateUploadUrl();
+export const generateUploadUrl = mutation({
+  args: {},
+  handler: async (ctx) => {
+    await getAuthenticatedUser(ctx);
+    return await ctx.storage.generateUploadUrl();
+  },
 });
 
 export const getProgressPhotoUrl = query({

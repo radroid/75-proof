@@ -109,7 +109,41 @@ type Shape = {
   requiredOnly?: boolean;
   /** Use the target's id for this field only, and the caller's own elsewhere. */
   onlyTheirs?: string;
+  /** Finish the target's challenge first. It is active otherwise. */
+  challengeStatus?: "completed" | "failed";
 };
+
+/** Text arguments that are saved or displayed, never used to look someone up. */
+const HARMLESS_TEXT = [
+  "ageRange",
+  "auth",
+  "avatarUrl",
+  "bio",
+  "category",
+  "content",
+  "defaultEnd",
+  "defaultStart",
+  "emoji",
+  "eveningTime",
+  "goals",
+  "healthConditions",
+  "icon",
+  "identityStatement",
+  "morningTime",
+  "notes",
+  "p256dh",
+  "reminderTime",
+  "selectedTemplateSlug",
+  "slug",
+  "statement",
+  "templateSlug",
+  "title",
+  "unit",
+  "userAgent",
+  "windDownAt",
+  "workEnd",
+  "workStart",
+];
 
 function buildArgs(
   json: ValidatorJson,
@@ -152,15 +186,15 @@ function buildArgs(
     case "null":
       return null;
     case "any":
-      return {};
+      throw new Error("Declare the arguments: these tests can't fill in v.any().");
     case "string":
-      if (field.endsWith("Id") && !(field in target.strings)) {
-        throw new Error(
-          `"${field}" is a plain string. Declare it with v.id(...), or add it ` +
-            "to the strings in seedPerson().",
-        );
-      }
-      return target.strings[field] ?? "value";
+      if (field in target.strings) return target.strings[field];
+      if (HARMLESS_TEXT.includes(field)) return "value";
+      throw new Error(
+        `Can "${field}" find a person or a row? Then declare it with v.id(...) ` +
+          "or add the target's own value to the strings in seedPerson(). If it " +
+          "is only ever saved or displayed, add it to HARMLESS_TEXT.",
+      );
   }
 }
 
@@ -190,6 +224,11 @@ function shapesOf(args: ValidatorJson): Shape[] {
   }
   if (hasOptional) {
     shapes.push({ label: "their ids, required only", requiredOnly: true });
+  }
+  for (const challengeStatus of ["completed", "failed"] as const) {
+    if (JSON.stringify(args).includes('"tableName":"challenges"')) {
+      shapes.push({ label: `their ${challengeStatus} challenge`, challengeStatus });
+    }
   }
   if (idFields.size > 1) {
     for (const onlyTheirs of idFields) {
@@ -221,7 +260,24 @@ async function seedPerson(
       hasSeenTutorial: false,
       longestStreak: 9,
       lifetimeRestartCount: 4,
+      avatarUrl: `https://img.example/${name}`,
       identityStatement: `${mark} statement`,
+      onboarding: {
+        completedAt: DAY,
+        ageRange: `${mark} age`,
+        healthConditions: [`${mark} condition`],
+        goals: [`${mark} goal`],
+        healthAdvisoryAcknowledged: true,
+        setupTier: "added",
+      },
+      coachMemory: {
+        enabled: true,
+        ttlDays: 90,
+        ttlOptOut: false,
+        bio: `${mark} bio`,
+        facts: [`${mark} fact`],
+        updatedAt: 1,
+      },
       preferences: { timezone: "UTC", waterUnit: "oz" },
     });
     const challenges = await ctx.db.insert("challenges", {
@@ -230,6 +286,7 @@ async function seedPerson(
       currentDay: 1,
       status: "active",
       visibility,
+      templateSlug: `${mark} template`,
       daysTotal: 75,
     });
     await ctx.db.patch(users, { currentChallengeId: challenges });
@@ -261,8 +318,15 @@ async function seedPerson(
       noAlcohol: true,
       waterIntakeOz: 128,
       readingMinutes: 20,
+      workout1: {
+        type: "yoga",
+        name: `${mark} workout`,
+        durationMinutes: 45,
+        isOutdoor: false,
+      },
       progressPhotoId: _storage,
       progressPhotoThumbId: _storage,
+      photoAttachedFresh: true,
       allRequirementsMet: true,
     });
     const activityFeed = await ctx.db.insert("activityFeed", {
@@ -379,6 +443,9 @@ async function seedPerson(
         externalId: "value",
         endpoint: `https://push.example/${name}`,
         searchTerm: name,
+        query: name,
+        displayName: name,
+        name,
         date: DAY,
         startDate: DAY,
         userTimezone: "UTC",
@@ -437,6 +504,13 @@ async function callAgainstTarget(
       }),
     );
   }
+  if (shape.challengeStatus) {
+    await t.run((ctx) =>
+      ctx.db.patch(target.ids.challenges as Id<"challenges">, {
+        status: shape.challengeStatus,
+      }),
+    );
+  }
   if (erased) {
     await t.run(async (ctx) => {
       for (const id of theirRows) await ctx.db.delete(id as Id<"users">);
@@ -475,8 +549,15 @@ async function callAgainstTarget(
       .map((job) => JSON.stringify([job.name, job.args]))
       .filter(namesTarget),
   );
+  const sent = JSON.stringify(args);
+  const text = JSON.stringify(answer) ?? "undefined";
   return {
-    answer: JSON.stringify(answer) ?? "undefined",
+    answer: text,
+    // Friends and blocked people may be told who the target is, but nothing else.
+    reveals: Object.entries(target.ids)
+      .filter(([table]) => table !== "users" && table !== "friendships")
+      .filter(([, id]) => text.includes(id) && !sent.includes(id))
+      .map(([table]) => table),
     damaged,
     planted: [...planted, ...scheduled],
   };
@@ -536,6 +617,7 @@ describe("every public function", () => {
 
   test("is a query, mutation or action, because HTTP endpoints aren't tried here", () => {
     expect(functions.filter((fn) => fn.kind === "http").map((fn) => fn.name)).toEqual([]);
+    expect(Object.keys(modules)).not.toContain("./http.ts");
   });
 
   test.each(listed)(
@@ -567,8 +649,9 @@ describe("every public function", () => {
         },
       );
 
+      const filled = buildArgs(args, target);
       try {
-        await handler(ctx, buildArgs(args, target));
+        await handler(ctx, filled);
       } catch {
         // Refusing is fine. What matters is what it did before refusing.
       }
@@ -605,10 +688,11 @@ describe("every public function", () => {
   // is checked.
   describe.each<Caller>(["a friend", "someone they blocked"])("called by %s", (caller) => {
     test.each(attempts)("$name keeps private things private, using $using", async ({ fn, shape }) => {
-      const { answer, damaged } = await callAgainstTarget(fn, caller, shape, {
+      const { answer, reveals, damaged } = await callAgainstTarget(fn, caller, shape, {
         erased: false,
       });
       expect(answer).not.toContain("SECRET");
+      expect(reveals, `${fn.name} answered with these rows`).toEqual([]);
       expect(damaged, `${fn.name} changed someone else's rows`).toEqual([]);
     });
   });

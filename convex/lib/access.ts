@@ -140,6 +140,8 @@ export async function canSeeActivity(
   if (activity.userId === viewer._id) return true;
   if (activity.backfilled) return false;
   const challenge = await ctx.db.get(activity.challengeId);
-  if (!challenge || challenge.visibility === "private") return false;
+  // A line saved on someone else's challenge says nothing true about either.
+  if (challenge?.userId !== activity.userId) return false;
+  if (challenge.visibility === "private") return false;
   return await areFriends(ctx, viewer._id, activity.userId);
 }

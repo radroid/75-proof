@@ -92,7 +92,7 @@ export const getFriendsFeed = query({
       if (friendIdSet.has(String(activity.userId))) {
         const challenge = await ctx.db.get(activity.challengeId);
         if (
-          challenge &&
+          challenge?.userId === activity.userId &&
           (challenge.visibility === "public" ||
             challenge.visibility === "friends")
         ) {

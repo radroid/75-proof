@@ -227,7 +227,7 @@ export const markDayComplete = mutation({
           q.eq(q.field("dayNumber"), args.dayNumber)
         )
       )
-      .unique();
+      .first();
 
     if (existingFeedItems) {
       return existingFeedItems._id;

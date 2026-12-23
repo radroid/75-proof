@@ -239,6 +239,9 @@ export default defineSchema({
     readingMinutes: v.number(), // goal: 10 pages ~= 20 min
     progressPhotoId: v.optional(v.id("_storage")),
     progressPhotoThumbId: v.optional(v.id("_storage")),
+    // Set when the photo was attached right after its upload, which shows the
+    // log's owner uploaded it. Unset on logs from before that was checked.
+    photoAttachedFresh: v.optional(v.boolean()),
 
     // Computed
     allRequirementsMet: v.boolean(),

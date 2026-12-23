@@ -772,7 +772,7 @@ export const reconcileMissedDays = mutation({
             q.eq(q.field("dayNumber"), dayNumber)
           )
         )
-        .unique();
+        .first();
 
       if (!existingFeed) {
         await ctx.db.insert("activityFeed", {
@@ -1051,7 +1051,7 @@ export const updateChallengeDuration = mutation({
         user.currentChallengeId &&
         user.currentChallengeId !== args.challengeId
       ) {
-        const other = await ctx.db.get(user.currentChallengeId);
+        const other = await ownChallenge(ctx, user.currentChallengeId);
         if (other && other.status === "active") {
           throw new Error(
             "Another active challenge is already in progress; finish it first"
@@ -1124,7 +1124,7 @@ export const convertToHabitTracker = mutation({
       user.currentChallengeId &&
       user.currentChallengeId !== args.challengeId
     ) {
-      const other = await ctx.db.get(user.currentChallengeId);
+      const other = await ownChallenge(ctx, user.currentChallengeId);
       if (other && other.status === "active") {
         throw new Error(
           "Another active challenge is already in progress; finish it first"

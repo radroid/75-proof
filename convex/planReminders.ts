@@ -100,7 +100,7 @@ export const findDueBlockReminders = internalQuery({
               q.eq("habitDefinitionId", habitId).eq("dayNumber", dayNumber),
             )
             .first();
-          if (entry?.completed) continue; // already done — no reminder
+          if (entry?.completed && entry.challengeId === challenge?._id) continue; // already done — no reminder
         }
 
         const habit = habitId ? await ctx.db.get(habitId) : null;

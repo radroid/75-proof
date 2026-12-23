@@ -106,6 +106,7 @@ async function addPhoto(t: T, person: Awaited<ReturnType<typeof addPerson>>) {
       readingMinutes: 0,
       progressPhotoId: photo,
       progressPhotoThumbId: thumb,
+      photoAttachedFresh: true,
       allRequirementsMet: false,
     });
     return { photo, thumb };
@@ -242,6 +243,46 @@ describe("progress photos", () => {
         expect(await as[who].query(api.dailyLogs.getProgressPhotoUrl, { storageId })).toBeNull();
       }
     }
+  });
+
+  test("attached before this was checked get no link, even once their owner has moved on", async () => {
+    const { t, owner, stranger, as } = await cast("private");
+    const { photo, thumb } = await addPhoto(t, stranger);
+    await t.run(async (ctx) => {
+      const [log] = await ctx.db.query("dailyLogs").collect();
+      await ctx.db.patch(log._id, { photoAttachedFresh: undefined });
+    });
+    // Saving the same photo again proves nothing new.
+    await as.stranger.mutation(api.dailyLogs.createOrUpdateDailyLog, {
+      challengeId: stranger.challengeId,
+      userId: stranger.userId,
+      dayNumber: 1,
+      date: stranger.date,
+      progressPhotoId: photo,
+    });
+    for (const storageId of [photo, thumb]) {
+      expect(await as.stranger.query(api.dailyLogs.getProgressPhotoUrl, { storageId })).toBeNull();
+    }
+    expect(
+      await as.stranger.query(api.dailyLogs.getProgressPhotos, { challengeId: stranger.challengeId }),
+    ).toEqual([]);
+    expect(owner.userId).not.toBe(stranger.userId);
+  });
+
+  test("replaced without a thumbnail don't keep the old one", async () => {
+    const { t, owner, as } = await cast("private");
+    await addPhoto(t, owner);
+    const retake = await t.run((ctx) => ctx.storage.store(new Blob(["retake"])));
+    await as.owner.mutation(api.dailyLogs.createOrUpdateDailyLog, {
+      challengeId: owner.challengeId,
+      userId: owner.userId,
+      dayNumber: 1,
+      date: owner.date,
+      progressPhotoId: retake,
+    });
+    expect(
+      await as.owner.query(api.dailyLogs.getProgressPhotos, { challengeId: owner.challengeId }),
+    ).toMatchObject([{ storageId: retake, thumbUrl: null }]);
   });
 
   test("cannot be claimed after their owner replaces them", async () => {
@@ -600,6 +641,82 @@ describe("rows filed under the wrong person", () => {
   );
 });
 
+describe("rows planted before ownership was checked", () => {
+  const line = (
+    labelled: { userId: Id<"users"> },
+    challengeOf: { challengeId: Id<"challenges"> },
+  ) => ({
+    userId: labelled.userId,
+    type: "day_completed" as const,
+    challengeId: challengeOf.challengeId,
+    dayNumber: 1,
+    message: "Completed Day 1 of 75!",
+    createdAt: new Date().toISOString(),
+  });
+
+  test("a feed line joining two people reaches neither one's friends", async () => {
+    const { t, owner, stranger, as } = await cast("private");
+    const activityId = await t.run(async (ctx) => {
+      await ctx.db.patch(stranger.challengeId, { visibility: "public" });
+      return await ctx.db.insert("activityFeed", line(owner, stranger));
+    });
+    // Only the planted line could count; the owner's own is on a private challenge.
+    await t.run((ctx) => ctx.db.delete(owner.activityId));
+
+    expect(await as.friend.query(api.feed.getFriendsFeed, {})).toEqual([]);
+    const { rows } = await as.friend.query(api.leaderboard.getFriendsLeaderboard, {});
+    expect(rows.find((row) => row.user._id === owner.userId)?.daysThisWeek).toBe(0);
+    await expect(
+      as.friend.mutation(api.reactions.toggleReaction, { activityId, emoji: "👏" }),
+    ).rejects.toThrow("Activity not found");
+  });
+
+  test("repeated feed lines don't stop their owner finishing or backfilling a day", async () => {
+    const { t, owner, as } = await cast("private");
+    await t.run(async (ctx) => {
+      await ctx.db.insert("activityFeed", line(owner, owner));
+      await ctx.db.patch(owner.challengeId, { startDate: getDateForDay(owner.date, 0) });
+    });
+    const { challengeId } = owner;
+    await as.owner.mutation(api.challenges.reconcileMissedDays, {
+      challengeId,
+      missedDays: [1],
+      mode: "hard",
+      userTimezone: TZ,
+    });
+    await as.owner.mutation(api.habitEntries.markDayComplete, { challengeId, dayNumber: 1 });
+    expect(await as.owner.query(api.habitEntries.checkDayComplete, { challengeId, dayNumber: 1 })).toBe(true);
+  });
+
+  test("a current challenge that isn't yours doesn't get in the way or show its status", async () => {
+    const { t, owner, stranger, as } = await cast("private");
+    await t.run(async (ctx) => {
+      await ctx.db.patch(stranger.userId, { currentChallengeId: owner.challengeId });
+      await ctx.db.patch(stranger.challengeId, { status: "completed" });
+    });
+    const { challengeId } = stranger;
+    const pointAtOwner = () =>
+      t.run(async (ctx) => {
+        await ctx.db.patch(stranger.userId, { currentChallengeId: owner.challengeId });
+        await ctx.db.patch(stranger.challengeId, { status: "completed" });
+      });
+    await as.stranger.mutation(api.challenges.updateChallengeDuration, { challengeId, newDaysTotal: 100 });
+    await pointAtOwner();
+    await as.stranger.mutation(api.challenges.convertToHabitTracker, { challengeId });
+    await pointAtOwner();
+    await as.stranger.mutation(api.onboarding.completeOnboarding, {
+      displayName: "stranger",
+      timezone: TZ,
+      healthAdvisoryAcknowledged: true,
+      setupTier: "added",
+      startDate: stranger.date,
+      visibility: "private",
+      daysTotal: 75,
+      habits: [],
+    });
+  });
+});
+
 describe("the day plan", () => {
   const hours = { workStart: null, workEnd: null, windDownAt: "22:00" };
 
@@ -662,6 +779,17 @@ describe("the day plan", () => {
         });
       }
     });
+    // An entry someone else saved for the owner's habit doesn't mark it done.
+    await t.run((ctx) =>
+      ctx.db.insert("habitEntries", {
+        habitDefinitionId: owner.habitDefinitionId,
+        challengeId: stranger.challengeId,
+        userId: stranger.userId,
+        dayNumber: 1,
+        date: owner.date,
+        completed: true,
+      }),
+    );
     const due = await t.query(internal.planReminders.findDueBlockReminders, {});
     expect(due.map((d) => d.userId)).toEqual([owner.userId]);
   });
