@@ -1,5 +1,5 @@
 import { query } from "./_generated/server";
-import { dailyLogOn } from "./lib/access";
+import { dailyLogOn, sharingOf } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
 import { nameForOthers } from "./lib/displayName";
 import { Id } from "./_generated/dataModel";
@@ -157,9 +157,8 @@ export const getTodayPulse = query({
         continue;
       }
 
-      const showCompletion =
-        friend.preferences?.sharing?.showCompletionStatus ?? true;
-      if (!showCompletion) continue;
+      const shares = sharingOf(friend);
+      if (!shares.completion) continue;
 
       totalFriendsWithChallenge += 1;
 
@@ -193,7 +192,7 @@ export const getTodayPulse = query({
         for (const habit of hardHabits) {
           const entry = entryMap.get(String(habit._id));
           const done = entry?.completed === true;
-          if (done && habit.category) {
+          if (done && habit.category && shares.habits) {
             completedCategoriesForFriend.add(habit.category);
           }
           if (!done) allDone = false;
@@ -204,7 +203,8 @@ export const getTodayPulse = query({
         friendCompleteToday = allDone;
         if (allDone) friendsCompleteToday += 1;
       } else {
-        const log = await dailyLogOn(ctx, friendId, today);
+        // From this challenge only: an earlier one may have been private.
+        const log = await dailyLogOn(ctx, friendId, today, activeChallenge._id);
         if (log) {
           const completedCats = new Set<string>();
           if (log.workout1 || log.outdoorWorkoutCompleted) {
@@ -216,7 +216,7 @@ export const getTodayPulse = query({
           if (log.readingMinutes >= 20) {
             completedCats.add("mind");
           }
-          for (const cat of completedCats) {
+          for (const cat of shares.habits ? completedCats : []) {
             categoryCounts[cat] = (categoryCounts[cat] ?? 0) + 1;
           }
           friendCompleteToday = log.allRequirementsMet === true;

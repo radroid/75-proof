@@ -660,8 +660,11 @@ describe("rows planted before ownership was checked", () => {
       await ctx.db.patch(stranger.challengeId, { visibility: "public" });
       return await ctx.db.insert("activityFeed", line(owner, stranger));
     });
-    // Only the planted line could count; the owner's own is on a private challenge.
-    await t.run((ctx) => ctx.db.delete(owner.activityId));
+    await t.run(async (ctx) => {
+      // Shared with friends, so only the planted line is in question.
+      await ctx.db.patch(owner.challengeId, { visibility: "friends" });
+      await ctx.db.delete(owner.activityId);
+    });
 
     expect(await as.friend.query(api.feed.getFriendsFeed, {})).toEqual([]);
     expect(await as.owner.query(api.feed.getPersonalFeed, {})).toEqual([]);
@@ -843,6 +846,558 @@ describe("what friends see", () => {
       expect((await as[who].query(api.todayPulse.getTodayPulse, {})).friends).toEqual([]);
     }
   });
+});
+
+type Switch = "showStreak" | "showDayNumber" | "showCompletionStatus" | "showHabits";
+
+describe("sharing choices", () => {
+  /** An owner who finished a habit today, with one feed line of every kind. */
+  async function sharing(visibility: Visibility = "friends") {
+    const seeded = await cast(visibility);
+    const { t, owner, friend, as } = seeded;
+    const lines = await t.run(async (ctx) => {
+      await ctx.db.patch(owner.habitDefinitionId, { category: "fitness" });
+      const line = {
+        userId: owner.userId,
+        challengeId: owner.challengeId,
+        createdAt: new Date().toISOString(),
+      };
+      const add = (type: "challenge_started" | "milestone" | "challenge_failed" | "challenge_completed", message: string, dayNumber?: number) =>
+        ctx.db.insert("activityFeed", { ...line, type, message, dayNumber });
+      return {
+        day_completed: owner.activityId,
+        challenge_started: await add("challenge_started", "Started a 75-day challenge!"),
+        milestone: await add("milestone", "Reached Day 7 of 75!", 7),
+        challenge_failed: await add("challenge_failed", "Challenge ended on Day 9.", 9),
+        challenge_completed: await add("challenge_completed", "Completed the 75-day challenge!", 75),
+      };
+    });
+    await t.run((ctx) =>
+      ctx.db.insert("feedReactions", {
+        activityId: owner.activityId,
+        userId: owner.userId,
+        emoji: "🔥",
+        createdAt: owner.date,
+      }),
+    );
+    for (const [who, person] of [["owner", owner], ["friend", friend]] as const) {
+      await as[who].mutation(api.habitEntries.updateCounterEntry, {
+        habitDefinitionId: person.habitDefinitionId,
+        challengeId: person.challengeId,
+        userId: person.userId,
+        dayNumber: 1,
+        date: person.date,
+        value: 10,
+        userTimezone: TZ,
+      });
+    }
+    return {
+      ...seeded,
+      lines,
+      turnOff: async (person: { userId: Id<"users"> }, ...off: Switch[]) => {
+        const shown = (name: Switch) => !off.includes(name);
+        await t.run((ctx) =>
+          ctx.db.patch(person.userId, {
+            preferences: {
+              timezone: TZ,
+              waterUnit: "oz",
+              sharing: {
+                showStreak: shown("showStreak"),
+                showDayNumber: shown("showDayNumber"),
+                showCompletionStatus: shown("showCompletionStatus"),
+                showHabits: shown("showHabits"),
+              },
+            },
+          }),
+        );
+      },
+      friendSees: async () => {
+        const feed = await as.friend.query(api.feed.getFriendsFeed, {});
+        const board = (await as.friend.query(api.leaderboard.getFriendsLeaderboard, {})).rows;
+        return {
+          card: (await as.friend.query(api.feed.getFriendProgress, {}))[0],
+          feed,
+          types: feed.map((line) => line.type).sort(),
+          board,
+          row: board.find((row) => row.user._id === owner.userId),
+          pulse: await as.friend.query(api.todayPulse.getTodayPulse, {}),
+          reactions: await as.friend.query(api.reactions.getReactionsForActivities, {
+            activityIds: Object.values(lines),
+          }),
+        };
+      },
+    };
+  }
+
+  test("share everything until one is turned off", async () => {
+    const { friendSees, owner } = await sharing();
+    const seen = await friendSees();
+    expect(seen.card).toMatchObject({ coStreak: 1, todayComplete: true });
+    expect(seen.types).toEqual([
+      "challenge_completed",
+      "challenge_failed",
+      "challenge_started",
+      "day_completed",
+      "milestone",
+    ]);
+    expect(seen.feed.find((line) => line.type === "day_completed")).toMatchObject({
+      dayNumber: 1,
+      challengeId: owner.challengeId,
+      message: "Completed Day 1 of 75!",
+    });
+    expect(seen.row).toMatchObject({ daysThisWeek: 1, currentDay: 1 });
+    expect(seen.pulse.categories).toMatchObject([{ category: "fitness", completed: 1 }]);
+  });
+
+  test.each([
+    ["a private challenge", "private", []],
+    ["completion turned off", "friends", ["showCompletionStatus"]],
+  ] as const)("%s takes the whole leaderboard row away, before ranking", async (_, visibility, off) => {
+    const { owner, turnOff, friendSees, as } = await sharing(visibility);
+    await turnOff(owner, ...off);
+    const { board, card } = await friendSees();
+    expect(board.map((row) => row.isSelf)).toEqual([true]);
+    expect(JSON.stringify(board)).not.toContain(owner.userId);
+    expect(card?.coStreak ?? 0).toBe(0);
+
+    const own = await as.owner.query(api.leaderboard.getFriendsLeaderboard, {});
+    expect(own.rows.find((row) => row.isSelf)).toMatchObject({ daysThisWeek: 1, currentDay: 1 });
+  });
+
+  test("an ended private challenge stays private until there is a shared one", async () => {
+    const { t, owner, friendSees } = await sharing("private");
+    await t.run((ctx) => ctx.db.patch(owner.challengeId, { status: "failed" }));
+    expect((await friendSees()).row).toBeUndefined();
+
+    await t.run((ctx) =>
+      ctx.db.insert("challenges", {
+        userId: owner.userId,
+        startDate: owner.date,
+        currentDay: 1,
+        status: "active",
+        visibility: "friends",
+      }),
+    );
+    // The days on the private one still don't count.
+    expect((await friendSees()).row).toMatchObject({ daysThisWeek: 0 });
+  });
+
+  test("between challenges, the newest one decides", async () => {
+    const { t, owner, friendSees } = await sharing("friends");
+    await t.run(async (ctx) => {
+      await ctx.db.patch(owner.challengeId, { status: "completed" });
+      await ctx.db.insert("challenges", {
+        userId: owner.userId,
+        startDate: owner.date,
+        currentDay: 1,
+        status: "failed",
+        visibility: "private",
+      });
+    });
+    expect((await friendSees()).row).toBeUndefined();
+  });
+
+  test("today's log from an earlier private challenge stays out of the pulse", async () => {
+    const { t, owner, friendSees } = await sharing("private");
+    await t.run(async (ctx) => {
+      await ctx.db.insert("dailyLogs", {
+        challengeId: owner.challengeId,
+        userId: owner.userId,
+        dayNumber: 1,
+        date: owner.date,
+        outdoorWorkoutCompleted: true,
+        dietFollowed: true,
+        noAlcohol: true,
+        waterIntakeOz: 128,
+        readingMinutes: 20,
+        allRequirementsMet: true,
+      });
+      await ctx.db.patch(owner.challengeId, { status: "failed" });
+      await ctx.db.insert("challenges", {
+        userId: owner.userId,
+        startDate: owner.date,
+        currentDay: 1,
+        status: "active",
+        visibility: "friends",
+      });
+    });
+    expect((await friendSees()).pulse).toMatchObject({
+      categories: [],
+      totalFriendsWithChallenge: 1,
+      friendsCompleteToday: 0,
+      friends: [{ completedToday: false }],
+    });
+  });
+
+  test("a backfilled day reaches friends in neither the feed nor its reactions", async () => {
+    const { t, owner, lines, friendSees, as } = await sharing();
+    await t.run((ctx) => ctx.db.patch(owner.activityId, { backfilled: true }));
+    const seen = await friendSees();
+    expect(seen.types).not.toContain("day_completed");
+    expect(seen.reactions[lines.day_completed]).toEqual([]);
+    expect(await as.owner.query(api.feed.getPersonalFeed, {})).toHaveLength(5);
+  });
+
+  test("the order of leaderboard rows doesn't give a hidden day number away", async () => {
+    const { t, owner, friend, turnOff, friendSees, as } = await sharing();
+    await t.run((ctx) => ctx.db.patch(owner.challengeId, { currentDay: 40 }));
+    const order = async () => (await friendSees()).board.map((row) => row.isSelf);
+    expect(await order()).toEqual([false, true]);
+    await turnOff(owner, "showDayNumber");
+    expect(await order()).toEqual([true, false]);
+
+    // The viewer's own choices hide nothing from the viewer.
+    await turnOff(owner);
+    await turnOff(friend, "showDayNumber", "showCompletionStatus");
+    expect((await friendSees()).row).toMatchObject({ currentDay: 40, daysThisWeek: 1 });
+    expect((await as.friend.query(api.leaderboard.getFriendsLeaderboard, {})).rows).toHaveLength(2);
+  });
+
+  test("a backfilled day counts on the leaderboard for its owner only", async () => {
+    const { t, owner, friendSees, as } = await sharing();
+    const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    const addDay = (createdAt: string, backfilled?: boolean) =>
+      t.run((ctx) =>
+        ctx.db.insert("activityFeed", {
+          userId: owner.userId,
+          challengeId: owner.challengeId,
+          type: "day_completed",
+          message: "Completed a day",
+          createdAt,
+          backfilled,
+        }),
+      );
+    // Today was finished for real, so backfilling another day today changes nothing.
+    await addDay(new Date().toISOString(), true);
+    await addDay(daysAgo(2), true);
+    await addDay(daysAgo(9), true);
+    await addDay(daysAgo(10));
+
+    expect((await friendSees()).row).toMatchObject({ daysThisWeek: 1, daysLastWeek: 1 });
+    const own = await as.owner.query(api.leaderboard.getFriendsLeaderboard, {});
+    expect(own.rows.find((row) => row.isSelf)).toMatchObject({ daysThisWeek: 2, daysLastWeek: 2 });
+  });
+
+  /** Days 2 and 3 of someone's challenge, yesterday and the day before, with their feed lines. */
+  async function addEarlierDays(t: T, person: Awaited<ReturnType<typeof addPerson>>) {
+    return await t.run(async (ctx) => {
+      const lines = [];
+      for (const dayNumber of [2, 3]) {
+        const day = { userId: person.userId, challengeId: person.challengeId, dayNumber };
+        const date = daysBefore(person.date, dayNumber - 1);
+        await ctx.db.insert("habitEntries", {
+          ...day,
+          habitDefinitionId: person.habitDefinitionId,
+          date,
+          completed: true,
+        });
+        lines.push(
+          await ctx.db.insert("activityFeed", {
+            ...day,
+            type: "day_completed",
+            message: `Completed Day ${dayNumber} of 75!`,
+            createdAt: `${date}T12:00:00.000Z`,
+          }),
+        );
+      }
+      return lines;
+    });
+  }
+  const daysBefore = (date: string, days: number) =>
+    new Date(Date.parse(date) - days * 86_400_000).toISOString().split("T")[0];
+
+  test.each(["owner", "friend"] as const)(
+    "a day the %s backfilled ends the days in a row together",
+    async (who) => {
+      const { t, owner, friend, friendSees } = await sharing();
+      const person = { owner, friend }[who];
+      const lines = { owner: await addEarlierDays(t, owner), friend: await addEarlierDays(t, friend) };
+      const yesterdays = lines[who][0];
+      const card = async () => (await friendSees()).card;
+      const addLine = (type: "day_completed" | "milestone", challengeId = person.challengeId, backfilled?: boolean) =>
+        t.run((ctx) =>
+          ctx.db.insert("activityFeed", {
+            userId: person.userId,
+            challengeId,
+            dayNumber: 2,
+            type,
+            message: "Day 2",
+            createdAt: `${person.date}T12:00:00.000Z`,
+            backfilled,
+          }),
+        );
+      const elsewhere = await t.run((ctx) =>
+        ctx.db.insert("challenges", {
+          userId: person.userId,
+          startDate: person.date,
+          currentDay: 2,
+          status: "failed",
+          visibility: "friends",
+        }),
+      );
+      expect(await card()).toMatchObject({ coStreak: 3 });
+
+      await t.run((ctx) => ctx.db.patch(yesterdays, { backfilled: true }));
+      expect(await card()).toMatchObject({ coStreak: 1, todayComplete: true });
+      await addLine("milestone");
+      await addLine("day_completed", elsewhere);
+      expect(await card(), "other lines about a day 2").toMatchObject({ coStreak: 1 });
+
+      const live = await addLine("day_completed");
+      expect(await card(), "finished before it was backfilled").toMatchObject({ coStreak: 3 });
+
+      await t.run(async (ctx) => {
+        await ctx.db.delete(live);
+        await ctx.db.delete(yesterdays);
+      });
+      await addLine("day_completed", elsewhere, true);
+      expect(await card(), "every backfill leaves a line, so none means it wasn't").toMatchObject({ coStreak: 3 });
+    },
+  );
+
+  test.each(["habits", "daily logs"])(
+    "backfilling a challenge kept in %s marks its days as backfilled",
+    async (kind) => {
+      const { t, owner, friend, friendSees, as } = await sharing();
+      await addEarlierDays(t, friend);
+      await t.run(async (ctx) => {
+        await ctx.db.patch(owner.challengeId, { startDate: daysBefore(owner.date, 3) });
+        if (kind === "habits") return;
+        await ctx.db.delete(owner.habitDefinitionId);
+        const log = {
+          challengeId: owner.challengeId,
+          userId: owner.userId,
+          outdoorWorkoutCompleted: true,
+          dietFollowed: true,
+          noAlcohol: true,
+          waterIntakeOz: 128,
+          readingMinutes: 20,
+        };
+        await ctx.db.insert("dailyLogs", { ...log, dayNumber: 4, date: owner.date, allRequirementsMet: true });
+        // Yesterday was half filled in at the time. Day 2 has no log at all.
+        await ctx.db.insert("dailyLogs", {
+          ...log,
+          readingMinutes: 5,
+          dayNumber: 3,
+          date: daysBefore(owner.date, 1),
+          allRequirementsMet: false,
+        });
+      });
+      const { backfilledDays } = await as.owner.mutation(api.challenges.reconcileMissedDays, {
+        challengeId: owner.challengeId,
+        missedDays: [2, 3],
+        mode: "all",
+        userTimezone: TZ,
+      });
+      expect(backfilledDays).toEqual([2, 3]);
+      const lines = await t.run((ctx) => ctx.db.query("activityFeed").collect());
+      expect(
+        lines.filter((line) => line.userId === owner.userId && line.backfilled).map((line) => line.dayNumber),
+      ).toEqual([2, 3]);
+      expect((await friendSees()).card).toMatchObject({ coStreak: 1 });
+    },
+  );
+
+  test("only backfilling can finish a past day", async () => {
+    const { t, owner, as } = await sharing();
+    await t.run((ctx) => ctx.db.patch(owner.challengeId, { startDate: daysBefore(owner.date, 3) }));
+    const day = {
+      challengeId: owner.challengeId,
+      userId: owner.userId,
+      dayNumber: 3,
+      date: daysBefore(owner.date, 1),
+      userTimezone: TZ,
+    };
+    const habit = { ...day, habitDefinitionId: owner.habitDefinitionId };
+    for (const attempt of [
+      as.owner.mutation(api.habitEntries.toggleTaskEntry, habit),
+      as.owner.mutation(api.habitEntries.updateCounterEntry, { ...habit, value: 10 }),
+      as.owner.mutation(api.dailyLogs.createOrUpdateDailyLog, { ...day, readingMinutes: 20 }),
+      as.owner.mutation(api.dailyLogs.quickLogWorkout, { ...day, workoutNumber: 1 }),
+    ]) {
+      await expect(attempt).rejects.toThrow(/no longer editable/);
+    }
+  });
+
+  test("everything that can finish a day is known, so a new way to backfill can't go unmarked", () => {
+    const finishes = /\b(completed|allRequirementsMet)(:(?!\s*(false|v\.))|\s*[,}])/;
+    const sources = import.meta.glob("./**/*.ts", { query: "?raw", import: "default", eager: true });
+    const writers = Object.entries(sources as Record<string, string>)
+      .filter(([path]) => !/\.test\.ts$|_generated/.test(path))
+      .flatMap(([path, source]) =>
+        source
+          .split(/^(?=(?:export )?(?:const|async function|function) \w+)/m)
+          .filter((part) => /\.(insert|patch|replace)\(/.test(part) && finishes.test(part))
+          .map((part) => `${path.slice(2, -3)}:${part.match(/(?:const|function) (\w+)/)?.[1]}`),
+      )
+      .sort();
+    // A day counts with friends unless it's marked as backfilled. Before adding
+    // to this list: if it can finish a past day, it has to mark the daily log or
+    // write a backfilled feed line, as reconcileMissedDays does.
+    expect(writers).toEqual([
+      "challenges:backfillStandardHabitsIfEmpty", // Copies days already finished.
+      "challenges:reconcileMissedDays", // Marks each day.
+      // The rest refuse past days when the app sends its time zone, as it does.
+      "dailyLogs:createOrUpdateDailyLog",
+      "dailyLogs:quickLogWorkout",
+      "habitEntries:toggleTaskEntry",
+      "habitEntries:updateCounterEntry",
+    ]);
+  });
+
+  test("a daily log says itself whether its day was backfilled", async () => {
+    const { t, owner, friendSees } = await sharing();
+    const logId = await t.run(async (ctx) => {
+      await ctx.db.delete(owner.habitDefinitionId);
+      await ctx.db.delete(owner.activityId);
+      return await ctx.db.insert("dailyLogs", {
+        challengeId: owner.challengeId,
+        userId: owner.userId,
+        dayNumber: 1,
+        date: owner.date,
+        outdoorWorkoutCompleted: true,
+        dietFollowed: true,
+        noAlcohol: true,
+        waterIntakeOz: 128,
+        readingMinutes: 20,
+        allRequirementsMet: true,
+      });
+    });
+    expect((await friendSees()).card).toMatchObject({ coStreak: 1 });
+    await t.run((ctx) => ctx.db.patch(logId, { backfilled: true }));
+    expect((await friendSees()).card).toMatchObject({ coStreak: 0, todayComplete: true });
+
+    // If a date has several logs, the newest decides.
+    await t.run(async (ctx) => {
+      const log = await ctx.db.get(logId);
+      if (!log) throw new Error("No log");
+      const { _id, _creationTime, ...fields } = log;
+      await ctx.db.insert("dailyLogs", { ...fields, backfilled: undefined, allRequirementsMet: false });
+    });
+    expect((await friendSees()).card).toMatchObject({ coStreak: 0, todayComplete: false });
+  });
+
+  test("saved settings that leave a choice out don't turn it back on", async () => {
+    const { t, owner, turnOff, as } = await sharing();
+    await turnOff(owner, "showStreak", "showHabits");
+    const preferences = { timezone: TZ, waterUnit: "ml" as const };
+    const saved = () =>
+      t.run(async (ctx) => (await ctx.db.get(owner.userId))?.preferences);
+
+    await as.owner.mutation(api.users.updateUser, { preferences });
+    expect(await saved()).toMatchObject({
+      waterUnit: "ml",
+      sharing: { showStreak: false, showHabits: false },
+    });
+    // Versions from before "Show habits" send the other three.
+    await as.owner.mutation(api.users.updateUser, {
+      preferences: {
+        ...preferences,
+        sharing: { showStreak: true, showDayNumber: true, showCompletionStatus: true },
+      },
+    });
+    expect(await saved()).toMatchObject({ sharing: { showStreak: true, showHabits: false } });
+  });
+
+  test("with completion off, no finished day reaches the feed, whatever the day choice", async () => {
+    const { owner, lines, turnOff, friendSees } = await sharing();
+    await turnOff(owner, "showCompletionStatus");
+    const seen = await friendSees();
+    expect(seen.types).not.toContain("day_completed");
+    expect(seen.types).toHaveLength(4);
+    expect(seen.reactions[lines.day_completed]).toEqual([]);
+    expect(seen.card).toMatchObject({ coStreak: 0, todayComplete: null });
+    expect(seen.pulse).toMatchObject({ friends: [], categories: [], totalFriendsWithChallenge: 0 });
+
+    await turnOff(owner, "showCompletionStatus", "showDayNumber");
+    expect((await friendSees()).feed).toEqual([]);
+  });
+
+  test("with the day number off, a feed line says only that a day was finished", async () => {
+    const { t, owner, lines, turnOff, friendSees, as } = await sharing();
+    const stored = () => t.run((ctx) => ctx.db.query("activityFeed").collect());
+    const before = await stored();
+    await turnOff(owner, "showDayNumber");
+    const seen = await friendSees();
+    // The whole line, so a field added later has to be decided on too.
+    expect(seen.feed).toEqual([
+      {
+        _id: owner.activityId,
+        userId: owner.userId,
+        type: "day_completed",
+        message: "Completed the day!",
+        createdAt: before.find((line) => line._id === owner.activityId)?.createdAt,
+        user: { displayName: "owner", avatarUrl: undefined },
+      },
+    ]);
+    expect(Object.keys(seen.feed[0]).sort()).toEqual(
+      ["_id", "createdAt", "message", "type", "user", "userId"],
+    );
+    expect(seen.row).toMatchObject({ currentDay: null, daysThisWeek: 1 });
+    expect(seen.card?.challenge).toMatchObject({ currentDay: null, startDate: "" });
+    // Days in a row together can equal the day number.
+    expect(seen.card).toMatchObject({ coStreak: 0, todayComplete: true });
+
+    // Reactions follow the feed: kept on the line shown, nothing for the rest.
+    expect(seen.reactions[lines.day_completed]).toMatchObject([{ emoji: "🔥", count: 1 }]);
+    for (const [type, activityId] of Object.entries(lines)) {
+      if (type === "day_completed") continue;
+      expect(seen.reactions[activityId], type).toEqual([]);
+      await expect(
+        as.friend.mutation(api.reactions.toggleReaction, { activityId, emoji: "👏" }),
+        type,
+      ).rejects.toThrow("Activity not found");
+    }
+
+    const own = await as.owner.query(api.leaderboard.getFriendsLeaderboard, {});
+    expect(own.rows.find((row) => row.isSelf)).toMatchObject({ currentDay: 1 });
+
+    // Nothing stored changes, and the owner still sees it all.
+    expect(await stored()).toEqual(before);
+    expect(await as.owner.query(api.feed.getPersonalFeed, {})).toHaveLength(5);
+  });
+
+  test("with the streak off, there are no days in a row together", async () => {
+    const { owner, friend, turnOff, friendSees } = await sharing();
+    await turnOff(friend, "showStreak", "showDayNumber", "showCompletionStatus");
+    expect((await friendSees()).card, "the viewer's own choices don't matter").toMatchObject({ coStreak: 1 });
+    await turnOff(owner, "showStreak");
+    expect((await friendSees()).card).toMatchObject({ coStreak: 0, todayComplete: true });
+  });
+
+  test.each(["with habits", "without habits"])(
+    "with habits off, a challenge %s adds to today's totals but no category",
+    async (kind) => {
+      const { t, owner, turnOff, friendSees } = await sharing();
+      if (kind === "without habits") {
+        await t.run(async (ctx) => {
+          await ctx.db.delete(owner.habitDefinitionId);
+          await ctx.db.insert("dailyLogs", {
+            challengeId: owner.challengeId,
+            userId: owner.userId,
+            dayNumber: 1,
+            date: owner.date,
+            outdoorWorkoutCompleted: true,
+            dietFollowed: true,
+            noAlcohol: true,
+            waterIntakeOz: 128,
+            readingMinutes: 20,
+            allRequirementsMet: true,
+          });
+        });
+      }
+      expect((await friendSees()).pulse.categories).not.toEqual([]);
+      await turnOff(owner, "showHabits");
+      const { pulse, card } = await friendSees();
+      expect(pulse).toMatchObject({
+        categories: [],
+        totalFriendsWithChallenge: 1,
+        friendsCompleteToday: 1,
+        friends: [{ completedToday: true }],
+      });
+      expect(card?.habits).toBeNull();
+    },
+  );
 });
 
 describe("reactions", () => {
