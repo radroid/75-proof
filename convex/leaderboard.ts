@@ -1,4 +1,5 @@
 import { query } from "./_generated/server";
+import { sharingOf } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
 import { nameForOthers } from "./lib/displayName";
 import { Id } from "./_generated/dataModel";
@@ -80,6 +81,28 @@ export const getFriendsLeaderboard = query({
         if (!participant) return null;
 
         const isSelf = String(participantId) === String(user._id);
+        const shares = sharingOf(participant);
+
+        const activeChallenge = await ctx.db
+          .query("challenges")
+          .withIndex("by_user", (q) => q.eq("userId", participantId))
+          .filter((q) => q.eq(q.field("status"), "active"))
+          .unique();
+        // Between challenges, the last one's visibility still stands.
+        const currentChallenge =
+          activeChallenge ??
+          (await ctx.db
+            .query("challenges")
+            .withIndex("by_user", (q) => q.eq("userId", participantId))
+            .order("desc")
+            .first());
+        // No row at all: a zero would look like someone who did nothing.
+        if (
+          !isSelf &&
+          (!shares.completion || currentChallenge?.visibility === "private")
+        ) {
+          return null;
+        }
 
         const activities = await ctx.db
           .query("activityFeed")
@@ -92,8 +115,11 @@ export const getFriendsLeaderboard = query({
         const lastWeekDays = new Set<string>();
         for (const a of activities) {
           if (a.type !== "day_completed") continue;
+          // As in the feed, backfilled days are only for their owner.
+          if (!isSelf && a.backfilled) continue;
           const challenge = await ctx.db.get(a.challengeId);
           if (challenge?.userId !== participantId) continue;
+          if (!isSelf && challenge.visibility === "private") continue;
           const key = dateKey(a.createdAt);
           if (a.createdAt >= thisWeekStartIso) {
             thisWeekDays.add(key);
@@ -102,22 +128,10 @@ export const getFriendsLeaderboard = query({
           }
         }
 
-        const activeChallenge = await ctx.db
-          .query("challenges")
-          .withIndex("by_user", (q) => q.eq("userId", participantId))
-          .filter((q) => q.eq(q.field("status"), "active"))
-          .unique();
-
-        let currentDay: number | null = null;
-        if (activeChallenge) {
-          if (isSelf) {
-            currentDay = activeChallenge.currentDay;
-          } else if (activeChallenge.visibility !== "private") {
-            const showDayNumber =
-              participant.preferences?.sharing?.showDayNumber ?? true;
-            currentDay = showDayNumber ? activeChallenge.currentDay : null;
-          }
-        }
+        const currentDay =
+          activeChallenge && (isSelf || shares.dayNumber)
+            ? activeChallenge.currentDay
+            : null;
 
         const row: LeaderboardRow = {
           user: {

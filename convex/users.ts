@@ -138,7 +138,16 @@ export const updateUser = mutation({
     const updates: Record<string, unknown> = {};
     if (args.displayName !== undefined) updates.displayName = args.displayName;
     if (args.avatarUrl !== undefined) updates.avatarUrl = args.avatarUrl;
-    if (args.preferences !== undefined) updates.preferences = args.preferences;
+    if (args.preferences !== undefined) {
+      // A choice that an older version leaves out keeps its saved value, because
+      // a missing one counts as shared.
+      const saved = user.preferences.sharing;
+      const sharing = args.preferences.sharing;
+      updates.preferences = {
+        ...args.preferences,
+        sharing: saved && sharing ? { ...saved, ...sharing } : (sharing ?? saved),
+      };
+    }
 
     await ctx.db.patch(user._id, updates);
   },

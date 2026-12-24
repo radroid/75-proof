@@ -87,11 +87,12 @@ export function refile(
     : { userId, challengeId, date };
 }
 
-/** The user's daily log for a date, from a challenge that is theirs. */
+/** The user's daily log for a date, from `challengeId` or any challenge that is theirs. */
 export async function dailyLogOn(
   ctx: QueryCtx | MutationCtx,
   userId: Id<"users">,
   date: string,
+  challengeId?: Id<"challenges">,
 ): Promise<Doc<"dailyLogs"> | null> {
   const logs = await ctx.db
     .query("dailyLogs")
@@ -99,6 +100,7 @@ export async function dailyLogOn(
     .order("desc")
     .collect();
   for (const log of logs) {
+    if (challengeId !== undefined && log.challengeId !== challengeId) continue;
     const challenge = await ctx.db.get(log.challengeId);
     if (challenge?.userId === userId) return log;
   }
@@ -128,20 +130,59 @@ export async function areFriends(
   return statuses.includes("accepted") && !statuses.includes("blocked");
 }
 
+/** What this person lets their friends see. Everything, until they say otherwise. */
+export function sharingOf(user: Doc<"users">) {
+  const sharing = user.preferences.sharing;
+  return {
+    streak: sharing?.showStreak ?? true,
+    dayNumber: sharing?.showDayNumber ?? true,
+    completion: sharing?.showCompletionStatus ?? true,
+    habits: sharing?.showHabits ?? true,
+  };
+}
+
+type Activity = Doc<"activityFeed">;
+type ActivityForFriends = Pick<
+  Activity,
+  "_id" | "userId" | "type" | "message" | "createdAt"
+> &
+  Partial<Activity>;
+
 /**
- * Whether `viewer` may see this activity: their own, or a friend's whose
- * challenge isn't private. Backfilled days are only ever shown to their owner.
+ * The activity as its owner's friends may see it, or null if they may not.
+ * Decided when it is read, so a choice made today covers older lines too.
+ * Backfilled days are only ever shown to their owner.
  */
+export async function activityForFriends(
+  ctx: QueryCtx | MutationCtx,
+  activity: Activity,
+): Promise<ActivityForFriends | null> {
+  if (activity.backfilled) return null;
+  const challenge = await ctx.db.get(activity.challengeId);
+  // A line saved on someone else's challenge says nothing true about either.
+  if (challenge?.userId !== activity.userId) return null;
+  if (challenge.visibility === "private") return null;
+  const owner = await ctx.db.get(activity.userId);
+  if (!owner) return null;
+
+  const shares = sharingOf(owner);
+  const { _id, userId, type, createdAt } = activity;
+  if (type === "day_completed" && !shares.completion) return null;
+  if (shares.dayNumber) return activity;
+  // Every other kind names a day, or was added on the first one.
+  if (type !== "day_completed") return null;
+  return { _id, userId, type, createdAt, message: "Completed the day!" };
+}
+
+/** Whether `viewer` may see this activity: their own, or one a friend shares. */
 export async function canSeeActivity(
   ctx: QueryCtx | MutationCtx,
   viewer: Doc<"users">,
-  activity: Doc<"activityFeed">,
+  activity: Activity,
 ): Promise<boolean> {
   if (activity.userId === viewer._id) return true;
-  if (activity.backfilled) return false;
-  const challenge = await ctx.db.get(activity.challengeId);
-  // A line saved on someone else's challenge says nothing true about either.
-  if (challenge?.userId !== activity.userId) return false;
-  if (challenge.visibility === "private") return false;
-  return await areFriends(ctx, viewer._id, activity.userId);
+  return (
+    (await activityForFriends(ctx, activity)) !== null &&
+    (await areFriends(ctx, viewer._id, activity.userId))
+  );
 }

@@ -112,9 +112,9 @@ export function effortRollingRate(
 
 /**
  * Current streak: consecutive complete days ending at currentDay. If today
- * isn't done yet, falls back to yesterday-anchored. Mirrors the friendship
- * `coStreak` logic (`convex/feed.ts:325`) so the two numbers can sit side by
- * side without confusing the user.
+ * isn't done yet, falls back to yesterday-anchored, like the friendship
+ * `coStreak` (`convex/feed.ts`). That one leaves backfilled days out, so it
+ * can be lower.
  */
 export function currentStreakFrom(
   completionMap: Record<number, boolean>,

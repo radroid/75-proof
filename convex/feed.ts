@@ -1,8 +1,9 @@
 import { v } from "convex/values";
-import { query } from "./_generated/server";
+import { query, type QueryCtx } from "./_generated/server";
+import { activityForFriends, sharingOf } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
 import { nameForOthers } from "./lib/displayName";
-import { Id } from "./_generated/dataModel";
+import { Doc, Id } from "./_generated/dataModel";
 
 // Helper: get accepted friend IDs for a user, excluding blocked
 async function getFriendIds(ctx: any, userId: Id<"users">): Promise<Id<"users">[]> {
@@ -93,30 +94,19 @@ export const getFriendsFeed = query({
 
     const friendActivities = [];
     for (const activity of allActivities) {
-      if (activity.backfilled) continue;
-      if (friendIdSet.has(String(activity.userId))) {
-        const challenge = await ctx.db.get(activity.challengeId);
-        if (
-          challenge?.userId === activity.userId &&
-          (challenge.visibility === "public" ||
-            challenge.visibility === "friends")
-        ) {
-          const activityUser = await ctx.db.get(activity.userId);
-          friendActivities.push({
-            ...activity,
-            // Surface the userId so consumers (e.g. the per-friend capsule
-            // filter on Progress) can group/filter rows without relying on
-            // the user's mutable display name.
-            userId: activity.userId,
-            user: activityUser
-              ? {
-                  displayName: nameForOthers(activityUser),
-                  avatarUrl: activityUser.avatarUrl,
-                }
-              : null,
-          });
-        }
-      }
+      if (!friendIdSet.has(String(activity.userId))) continue;
+      const shared = await activityForFriends(ctx, activity);
+      if (!shared) continue;
+      const activityUser = await ctx.db.get(activity.userId);
+      friendActivities.push({
+        ...shared,
+        user: activityUser
+          ? {
+              displayName: nameForOthers(activityUser),
+              avatarUrl: activityUser.avatarUrl,
+            }
+          : null,
+      });
     }
 
     return friendActivities.slice(0, 50);
@@ -140,7 +130,7 @@ export const getFriendProgress = query({
     const friendIds = await getFriendIds(ctx, user._id);
     const blockedIds = await getBlockedUserIds(ctx, user._id);
 
-    const myCompletionByDate = await getUserCompletionByDate(ctx, user._id);
+    const myDays = await finishedDays(ctx, user._id);
 
     const friendProgress = await Promise.all(
       friendIds
@@ -159,25 +149,25 @@ export const getFriendProgress = query({
             return null;
           }
 
-          const sharing = friend.preferences?.sharing;
-          const showDayNumber = sharing?.showDayNumber ?? true;
-          const showCompletionStatus = sharing?.showCompletionStatus ?? true;
-          const showHabits = sharing?.showHabits ?? true;
+          const {
+            streak: showStreak,
+            dayNumber: showDayNumber,
+            completion: showCompletionStatus,
+            habits: showHabits,
+          } = sharingOf(friend);
 
           let todayComplete = false;
-          let friendCompletionByDate: Map<string, boolean> = new Map();
+          let coStreak = 0;
           if (showCompletionStatus) {
-            friendCompletionByDate = await getUserCompletionByDate(
-              ctx,
-              friendId
-            );
+            const friendDays = await finishedDays(ctx, friendId);
             const today = new Date().toISOString().split("T")[0];
-            todayComplete = friendCompletionByDate.get(today) === true;
+            todayComplete = friendDays.all.has(today);
+            // Days in a row together can equal the day number, so hiding
+            // either one hides both.
+            if (showStreak && showDayNumber) {
+              coStreak = computeCoStreak(myDays.live, friendDays.live);
+            }
           }
-
-          const coStreak = showCompletionStatus
-            ? computeCoStreak(myCompletionByDate, friendCompletionByDate)
-            : 0;
 
           let habits: Array<{
             _id: Id<"habitDefinitions">;
@@ -257,64 +247,90 @@ export const getFriendProgress = query({
   },
 });
 
-async function getUserCompletionByDate(
-  ctx: any,
+/**
+ * The dates on which someone finished a day of their active challenge. `live`
+ * leaves out the days they backfilled, which don't count with friends.
+ */
+async function finishedDays(
+  ctx: QueryCtx,
   userId: Id<"users">
-): Promise<Map<string, boolean>> {
+): Promise<{ all: Set<string>; live: Set<string> }> {
+  const all = new Set<string>();
+  const live = new Set<string>();
+
   const activeChallenge = await ctx.db
     .query("challenges")
-    .withIndex("by_user", (q: any) => q.eq("userId", userId))
-    .filter((q: any) => q.eq(q.field("status"), "active"))
+    .withIndex("by_user", (q) => q.eq("userId", userId))
+    .filter((q) => q.eq(q.field("status"), "active"))
     .unique();
-
-  const result = new Map<string, boolean>();
-  if (!activeChallenge) return result;
+  if (!activeChallenge) return { all, live };
 
   const habitDefs = await ctx.db
     .query("habitDefinitions")
-    .withIndex("by_challenge", (q: any) =>
-      q.eq("challengeId", activeChallenge._id)
-    )
+    .withIndex("by_challenge", (q) => q.eq("challengeId", activeChallenge._id))
     .collect();
-
-  const hardHabits = habitDefs.filter((h: any) => h.isActive && h.isHard);
+  const hardHabits = habitDefs.filter((h) => h.isActive && h.isHard);
 
   if (hardHabits.length > 0) {
     const entries = await ctx.db
       .query("habitEntries")
-      .withIndex("by_challenge_day", (q: any) =>
+      .withIndex("by_challenge_day", (q) =>
         q.eq("challengeId", activeChallenge._id)
       )
       .collect();
+    // Entries don't say whether they were backfilled. The day's feed line does:
+    // every backfill leaves a marked one, unless the day was finished before.
+    const lines = await ctx.db
+      .query("activityFeed")
+      .withIndex("by_user", (q) => q.eq("userId", userId))
+      .filter((q) =>
+        q.and(
+          q.eq(q.field("type"), "day_completed"),
+          q.eq(q.field("challengeId"), activeChallenge._id)
+        )
+      )
+      .collect();
+    const backfilledDays = new Set(
+      lines.filter((line) => line.backfilled).map((line) => line.dayNumber)
+    );
+    for (const line of lines) {
+      if (!line.backfilled) backfilledDays.delete(line.dayNumber);
+    }
 
-    const byDate = new Map<string, Map<string, boolean>>();
+    const byDate = new Map<string, Map<string, Doc<"habitEntries">>>();
     for (const entry of entries) {
       if (!byDate.has(entry.date)) byDate.set(entry.date, new Map());
-      byDate.get(entry.date)!.set(String(entry.habitDefinitionId), entry.completed);
+      byDate.get(entry.date)!.set(String(entry.habitDefinitionId), entry);
     }
-    for (const [date, habitMap] of byDate) {
-      const allDone = hardHabits.every((h: any) => habitMap.get(String(h._id)) === true);
-      result.set(date, allDone);
+    for (const [date, byHabit] of byDate) {
+      const done = hardHabits.map((h) => byHabit.get(String(h._id)));
+      if (!done.every((entry) => entry?.completed === true)) continue;
+      all.add(date);
+      if (!done.some((entry) => backfilledDays.has(entry?.dayNumber))) {
+        live.add(date);
+      }
     }
   } else {
     const logs = await ctx.db
       .query("dailyLogs")
-      .withIndex("by_challenge", (q: any) =>
+      .withIndex("by_challenge", (q) =>
         q.eq("challengeId", activeChallenge._id)
       )
       .collect();
     for (const log of logs) {
-      result.set(log.date, log.allRequirementsMet === true);
+      // With several logs for a date, the newest counts.
+      all.delete(log.date);
+      live.delete(log.date);
+      if (!log.allRequirementsMet) continue;
+      all.add(log.date);
+      if (!log.backfilled) live.add(log.date);
     }
   }
 
-  return result;
+  return { all, live };
 }
 
-function computeCoStreak(
-  mine: Map<string, boolean>,
-  theirs: Map<string, boolean>
-): number {
+function computeCoStreak(mine: Set<string>, theirs: Set<string>): number {
   if (mine.size === 0 || theirs.size === 0) return 0;
 
   // Cap how far back we'll walk to compute a co-streak. 365 covers the longest
@@ -322,23 +338,22 @@ function computeCoStreak(
   const MAX_LOOKBACK = 365;
   let streak = 0;
   const cursor = new Date();
-  cursor.setHours(0, 0, 0, 0);
+  cursor.setUTCHours(0, 0, 0, 0);
 
   // Allow today to not yet be complete: if either isn't complete today,
   // start counting from yesterday instead.
   const date = new Date(cursor);
   const todayStr = date.toISOString().split("T")[0];
-  const bothToday =
-    mine.get(todayStr) === true && theirs.get(todayStr) === true;
+  const bothToday = mine.has(todayStr) && theirs.has(todayStr);
   if (!bothToday) {
-    date.setDate(date.getDate() - 1);
+    date.setUTCDate(date.getUTCDate() - 1);
   }
 
   for (let i = 0; i < MAX_LOOKBACK; i++) {
     const dateStr = date.toISOString().split("T")[0];
-    if (mine.get(dateStr) === true && theirs.get(dateStr) === true) {
+    if (mine.has(dateStr) && theirs.has(dateStr)) {
       streak += 1;
-      date.setDate(date.getDate() - 1);
+      date.setUTCDate(date.getUTCDate() - 1);
     } else {
       break;
     }
