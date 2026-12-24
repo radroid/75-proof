@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { query } from "./_generated/server";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
+import { nameForOthers } from "./lib/displayName";
 import { Id } from "./_generated/dataModel";
 
 // Helper: get accepted friend IDs for a user, excluding blocked
@@ -109,7 +110,7 @@ export const getFriendsFeed = query({
             userId: activity.userId,
             user: activityUser
               ? {
-                  displayName: activityUser.displayName,
+                  displayName: nameForOthers(activityUser),
                   avatarUrl: activityUser.avatarUrl,
                 }
               : null,
@@ -234,7 +235,7 @@ export const getFriendProgress = query({
           return {
             user: {
               _id: friend._id,
-              displayName: friend.displayName,
+              displayName: nameForOthers(friend),
               avatarUrl: friend.avatarUrl,
             },
             challenge: {

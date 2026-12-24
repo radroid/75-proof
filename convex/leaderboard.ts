@@ -1,5 +1,6 @@
 import { query } from "./_generated/server";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
+import { nameForOthers } from "./lib/displayName";
 import { Id } from "./_generated/dataModel";
 
 type LeaderboardRow = {
@@ -121,7 +122,7 @@ export const getFriendsLeaderboard = query({
         const row: LeaderboardRow = {
           user: {
             _id: participant._id,
-            displayName: isSelf ? "You" : participant.displayName,
+            displayName: isSelf ? "You" : nameForOthers(participant),
             avatarUrl: participant.avatarUrl,
           },
           daysThisWeek: thisWeekDays.size,

@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import { getAuthenticatedUser, getAuthenticatedUserOrNull } from "./lib/auth";
 import { Id } from "./_generated/dataModel";
+import { isEmailLike, nameForOthers } from "./lib/displayName";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -82,7 +83,7 @@ export const getFriends = query({
         if (!friend) return null;
         return {
           _id: friend._id,
-          displayName: friend.displayName,
+          displayName: nameForOthers(friend),
           avatarUrl: friend.avatarUrl,
         };
       })
@@ -112,7 +113,7 @@ export const getPendingRequests = query({
           user: requester
             ? {
                 _id: requester._id,
-                displayName: requester.displayName,
+                displayName: nameForOthers(requester),
                 avatarUrl: requester.avatarUrl,
               }
             : null,
@@ -145,7 +146,7 @@ export const getSentRequests = query({
           user: recipient
             ? {
                 _id: recipient._id,
-                displayName: recipient.displayName,
+                displayName: nameForOthers(recipient),
                 avatarUrl: recipient.avatarUrl,
               }
             : null,
@@ -176,7 +177,8 @@ export const getPendingRequestCount = query({
 export const searchUsers = query({
   args: { searchTerm: v.string() },
   handler: async (ctx, args) => {
-    if (args.searchTerm.length < 2) {
+    // An address finds nobody, not even by the words in it.
+    if (args.searchTerm.length < 2 || isEmailLike(args.searchTerm)) {
       return [];
     }
 
@@ -188,14 +190,19 @@ export const searchUsers = query({
       .withSearchIndex("search_displayName", (q) =>
         q.search("displayName", args.searchTerm)
       )
-      .take(15);
+      // Near the most a search can read. People left out below still take up
+      // room, and with a low limit the gaps would show that they exist.
+      .take(1000);
+    // Only the count: search text and names stay out of the logs. If it nears
+    // 500, hidden people need leaving out of the search index instead.
+    console.log("Name search matches:", results.length);
 
     return results
-      .filter((u) => u._id !== user._id)
+      .filter((u) => u._id !== user._id && !isEmailLike(u.displayName))
       .slice(0, 10)
       .map((u) => ({
         _id: u._id,
-        displayName: u.displayName,
+        displayName: nameForOthers(u),
         avatarUrl: u.avatarUrl,
       }));
   },

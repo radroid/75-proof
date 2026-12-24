@@ -1,6 +1,7 @@
 import { query } from "./_generated/server";
 import { dailyLogOn } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
+import { nameForOthers } from "./lib/displayName";
 import { Id } from "./_generated/dataModel";
 import { HABIT_CATEGORY_LABELS } from "./lib/habitCategories";
 
@@ -226,7 +227,7 @@ export const getTodayPulse = query({
       friendStatuses.push({
         user: {
           _id: friend._id,
-          displayName: friend.displayName,
+          displayName: nameForOthers(friend),
           avatarUrl: friend.avatarUrl,
         },
         completedToday: friendCompleteToday,
