@@ -45,6 +45,23 @@ export function getAutoFailUpperBound(
   return daysTotal === null ? beyondWindow : Math.min(beyondWindow, daysTotal);
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * When a missed day ends the challenge, if it's still unanswered: 12:00 UTC on
+ * the eighth day after it. The seventh day is then over in every timezone
+ * (UTC-12 is the last), so nobody loses time because a saved zone or a device's
+ * zone is wrong. An ended challenge can't be restored.
+ */
+export function missedDayDeadline(startDate: string, dayNumber: number): number {
+  return parseDate(startDate).getTime() + (dayNumber + RECONCILIATION_WINDOW_DAYS + 0.5) * DAY_MS;
+}
+
+/** The last day number whose deadline has passed. Below 1 when there is none yet. */
+export function lastExpiredDay(startDate: string, now: number): number {
+  return Math.floor((now - missedDayDeadline(startDate, 0)) / DAY_MS);
+}
+
 /** Add days to a YYYY-MM-DD date string, returning a new YYYY-MM-DD string. */
 export function addDays(dateStr: string, days: number): string {
   const d = parseDate(dateStr);
@@ -67,6 +84,21 @@ export function parseHHmm(hhmm: string): number | null {
   const min = Number(m[2]);
   if (h < 0 || h > 23 || min < 0 || min > 59) return null;
   return h * 60 + min;
+}
+
+/**
+ * The timezone saved for someone, or null when it isn't one. It's free text
+ * from the client, and Intl throws on anything it doesn't know, so a job must
+ * read it through here.
+ */
+export function savedTimezone(user: { preferences: { timezone: string } }): string | null {
+  const { timezone } = user.preferences;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: timezone });
+    return timezone;
+  } catch {
+    return null;
+  }
 }
 
 /**

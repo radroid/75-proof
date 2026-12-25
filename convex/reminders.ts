@@ -7,7 +7,7 @@ import {
 import { internal } from "./_generated/api";
 import { Id } from "./_generated/dataModel";
 import { dailyLogOn } from "./lib/access";
-import { getTodayInTimezone } from "./lib/dayCalculation";
+import { getTodayInTimezone, savedTimezone } from "./lib/dayCalculation";
 
 /**
  * Window width the cron runs on, in minutes. Must match the cron interval in
@@ -97,7 +97,7 @@ export const findDueReminders = internalQuery({
     for (const user of users) {
       const notif = user.preferences.notifications;
       if (!notif || !notif.enabled) continue;
-      const tz = user.preferences.timezone || "UTC";
+      const tz = savedTimezone(user) ?? "UTC";
       const nowHHmm = getLocalHHmm(tz, now);
       const nowMin = parseHHmm(nowHHmm);
       if (nowMin === null) continue;

@@ -9,6 +9,9 @@ import {
   effectiveDaysTotal,
   getReconciliationWindow,
   getAutoFailUpperBound,
+  lastExpiredDay,
+  missedDayDeadline,
+  savedTimezone,
 } from "./lib/dayCalculation";
 import { STANDARD_HABITS } from "./lib/standardHabits";
 import { getAuthenticatedUser } from "./lib/auth";
@@ -419,7 +422,8 @@ async function failChallengeInternal(
   const streakFromAttempt = Math.max(failedOnDay - 1, 0);
   const currentLongest = user?.longestStreak ?? 0;
   await ctx.db.patch(challenge.userId, {
-    currentChallengeId: undefined,
+    // With two active, the one they're on can be the other one.
+    ...(user?.currentChallengeId === challengeId && { currentChallengeId: undefined }),
     lifetimeRestartCount: (user?.lifetimeRestartCount ?? 0) + 1,
     longestStreak: Math.max(currentLongest, streakFromAttempt),
   });
@@ -562,9 +566,20 @@ export const checkChallengeStatus = mutation({
   },
 });
 
-/** Cron-callable: check all active challenges for days past the 7-day hard cap.
- *  This is the only auto-fail path on the happy path — users inside the 7-day
- *  window resolve via the reconciliation dialog on next visit. */
+/**
+ * The 4-hourly check ends a challenge only if the missed day's deadline is this
+ * moment or later. If the check had been failing, its first good run would
+ * otherwise end everything that piled up. Opening the app still ends the one
+ * someone is on. To undo this release, move it far ahead: the older check would
+ * end the ones left alone.
+ */
+export const CHECK_ENDS_DEADLINES_FROM = Date.UTC(2026, 11, 26, 12);
+
+/** Cron-callable: end the challenge someone is on once a missed day's deadline
+ *  has passed (see `missedDayDeadline`). Until then, people resolve it via the
+ *  reconciliation dialog on their next visit. An active challenge its owner
+ *  isn't on never ends here, whatever its deadline: they can't see it, so they
+ *  were never asked about its missed days. */
 export const checkAllActiveChallenges = internalMutation({
   args: {},
   handler: async (ctx) => {
@@ -573,40 +588,40 @@ export const checkAllActiveChallenges = internalMutation({
       .withIndex("by_status", (q) => q.eq("status", "active"))
       .collect();
 
+    let notOn = 0;
     for (const challenge of activeChallenges) {
       const user = await ctx.db.get(challenge.userId);
-      const tz = user?.preferences?.timezone ?? "UTC";
+      if (!user) continue;
+      const isOnIt = user.currentChallengeId === challenge._id;
+      if (!isOnIt) notOn++;
 
-      const todayStr = getTodayInTimezone(tz);
-      const todayDayNumber = computeDayNumber(challenge.startDate, todayStr);
       const daysTotal = effectiveDaysTotal(challenge);
       const cap = (n: number) => (daysTotal === null ? n : Math.min(n, daysTotal));
 
-      const hardCapUpperBound = getAutoFailUpperBound(todayDayNumber, daysTotal);
-      if (hardCapUpperBound < 1) {
-        const syncDay = cap(Math.max(todayDayNumber, 1));
-        if (challenge.currentDay !== syncDay) {
-          await ctx.db.patch(challenge._id, { currentDay: syncDay });
-        }
-        continue;
-      }
+      let ended = false;
+      const lastExpired = isOnIt ? cap(lastExpiredDay(challenge.startDate, Date.now())) : 0;
+      for (let day = 1; day <= lastExpired; day++) {
+        if (await isDayCompleteForChallenge(ctx, challenge._id, day)) continue;
 
-      let failed = false;
-      for (let day = 1; day <= hardCapUpperBound; day++) {
-        const complete = await isDayCompleteForChallenge(ctx, challenge._id, day);
-        if (!complete) {
-          await failChallengeInternal(ctx, challenge._id, day);
-          failed = true;
-          break;
-        }
+        const deadline = missedDayDeadline(challenge.startDate, day);
+        ended = deadline >= CHECK_ENDS_DEADLINES_FROM;
+        console.log(
+          `4-hourly check ${ended ? "ended a challenge" : "left an old challenge alone"}: ` +
+            `missed ${getDateForDay(challenge.startDate, day)}, deadline ${new Date(deadline).toISOString()}`,
+        );
+        if (ended) await failChallengeInternal(ctx, challenge._id, day);
+        break;
       }
+      if (ended) continue;
 
-      if (!failed) {
-        const syncDay = cap(Math.max(todayDayNumber, 1));
-        if (challenge.currentDay !== syncDay) {
-          await ctx.db.patch(challenge._id, { currentDay: syncDay });
-        }
+      const today = getTodayInTimezone(savedTimezone(user) ?? "UTC");
+      const syncDay = cap(Math.max(computeDayNumber(challenge.startDate, today), 1));
+      if (challenge.currentDay !== syncDay) {
+        await ctx.db.patch(challenge._id, { currentDay: syncDay });
       }
+    }
+    if (notOn > 0) {
+      console.log(`4-hourly check never ends an active challenge its owner isn't on: ${notOn} now`);
     }
   },
 });
