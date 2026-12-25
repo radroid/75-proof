@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { query, type QueryCtx } from "./_generated/server";
 import { activityForFriends, sharingOf } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
+import { addDays, getTodayFor } from "./lib/dayCalculation";
 import { nameForOthers } from "./lib/displayName";
 import { Doc, Id } from "./_generated/dataModel";
 
@@ -160,12 +161,15 @@ export const getFriendProgress = query({
           let coStreak = 0;
           if (showCompletionStatus) {
             const friendDays = await finishedDays(ctx, friendId);
-            const today = new Date().toISOString().split("T")[0];
-            todayComplete = friendDays.all.has(today);
+            const friendToday = getTodayFor(friend);
+            todayComplete = friendDays.all.has(friendToday);
             // Days in a row together can equal the day number, so hiding
             // either one hides both.
             if (showStreak && showDayNumber) {
-              coStreak = computeCoStreak(myDays.live, friendDays.live);
+              coStreak = computeCoStreak(
+                { days: myDays.live, today: getTodayFor(user) },
+                { days: friendDays.live, today: friendToday }
+              );
             }
           }
 
@@ -330,34 +334,24 @@ async function finishedDays(
   return { all, live };
 }
 
-function computeCoStreak(mine: Set<string>, theirs: Set<string>): number {
-  if (mine.size === 0 || theirs.size === 0) return 0;
+type Days = { days: Set<string>; today: string };
+
+function computeCoStreak(mine: Days, theirs: Days): number {
+  const both = (date: string) => mine.days.has(date) && theirs.days.has(date);
+
+  // A day that isn't over yet for one of them can still be finished, so it
+  // doesn't end the run. Their todays can differ.
+  const [firstOpen, lastOpen] = [mine.today, theirs.today].sort();
+  let date = lastOpen;
+  while (date >= firstOpen && !both(date)) date = addDays(date, -1);
 
   // Cap how far back we'll walk to compute a co-streak. 365 covers the longest
   // configurable challenge length (and is forgiving for habit-tracker mode).
   const MAX_LOOKBACK = 365;
   let streak = 0;
-  const cursor = new Date();
-  cursor.setUTCHours(0, 0, 0, 0);
-
-  // Allow today to not yet be complete: if either isn't complete today,
-  // start counting from yesterday instead.
-  const date = new Date(cursor);
-  const todayStr = date.toISOString().split("T")[0];
-  const bothToday = mine.has(todayStr) && theirs.has(todayStr);
-  if (!bothToday) {
-    date.setUTCDate(date.getUTCDate() - 1);
+  while (streak < MAX_LOOKBACK && both(date)) {
+    streak += 1;
+    date = addDays(date, -1);
   }
-
-  for (let i = 0; i < MAX_LOOKBACK; i++) {
-    const dateStr = date.toISOString().split("T")[0];
-    if (mine.has(dateStr) && theirs.has(dateStr)) {
-      streak += 1;
-      date.setUTCDate(date.getUTCDate() - 1);
-    } else {
-      break;
-    }
-  }
-
   return streak;
 }
