@@ -16,6 +16,7 @@ import {
 import { STANDARD_HABITS } from "./lib/standardHabits";
 import { getAuthenticatedUser } from "./lib/auth";
 import {
+  activeChallengeOf,
   ownChallenge,
   ownUser,
   refile,
@@ -110,11 +111,7 @@ export const getActiveChallenge = query({
   handler: async (ctx, args) => {
     const user = await ownUser(ctx, args.userId);
     if (!user) return null;
-    return await ctx.db
-      .query("challenges")
-      .withIndex("by_user", (q) => q.eq("userId", user._id))
-      .filter((q) => q.eq(q.field("status"), "active"))
-      .unique();
+    return await activeChallengeOf(ctx, user._id);
   },
 });
 
@@ -219,11 +216,7 @@ export const startChallenge = mutation({
     }
 
     // Check if user already has an active challenge
-    const existingChallenge = await ctx.db
-      .query("challenges")
-      .withIndex("by_user", (q) => q.eq("userId", args.userId))
-      .filter((q) => q.eq(q.field("status"), "active"))
-      .unique();
+    const existingChallenge = await activeChallengeOf(ctx, args.userId);
 
     if (existingChallenge) {
       throw new Error("User already has an active challenge");
