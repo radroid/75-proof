@@ -4,6 +4,7 @@ import { internal } from "./_generated/api";
 import { Id } from "./_generated/dataModel";
 import {
   getTodayInTimezone,
+  savedTimezone,
   getLocalHHmm,
   parseHHmm,
   computeDayNumber,
@@ -66,7 +67,7 @@ export const findDueBlockReminders = internalQuery({
       const notif = user.preferences.notifications;
       if (notif && notif.enabled === false) continue;
 
-      const tz = user.preferences.timezone || "UTC";
+      const tz = savedTimezone(user) ?? "UTC";
       const nowMin = parseHHmm(getLocalHHmm(tz, now));
       if (nowMin === null) continue;
       const localDate = getTodayInTimezone(tz);
