@@ -60,6 +60,11 @@ export function ReconciliationDialog({
             finished {isPlural ? "them" : "it"} in real life, or reset the
             challenge. If nothing happens within 7 days of a missed day, the
             challenge resets automatically.
+            <span className="mt-2 block">
+              {isPlural
+                ? "Friends won't see these days in their feed or your leaderboard count, and they won't count toward days together, unless you'd completed them before."
+                : "Friends won't see this day in their feed or your leaderboard count, and it won't count toward days together, unless you'd completed it before."}
+            </span>
           </DialogDescription>
         </DialogHeader>
         <DialogFooter className="flex-col gap-2 pb-[max(0px,env(safe-area-inset-bottom))] sm:flex-col sm:justify-stretch">
