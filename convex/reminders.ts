@@ -6,7 +6,7 @@ import {
 } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { Id } from "./_generated/dataModel";
-import { dailyLogOn } from "./lib/access";
+import { activeChallengeOf, dailyLogOn } from "./lib/access";
 import { getTodayInTimezone, savedTimezone } from "./lib/dayCalculation";
 
 /**
@@ -188,11 +188,7 @@ export const isDayAlreadyComplete = internalQuery({
     localDate: v.string(),
   },
   handler: async (ctx, args): Promise<boolean> => {
-    const activeChallenge = await ctx.db
-      .query("challenges")
-      .withIndex("by_user", (q) => q.eq("userId", args.userId))
-      .filter((q) => q.eq(q.field("status"), "active"))
-      .unique();
+    const activeChallenge = await activeChallengeOf(ctx, args.userId);
 
     if (activeChallenge) {
       const habitDefs = await ctx.db

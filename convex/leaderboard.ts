@@ -1,5 +1,5 @@
 import { query } from "./_generated/server";
-import { sharingOf } from "./lib/access";
+import { activeChallengeOf, sharingOf } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
 import { nameForOthers } from "./lib/displayName";
 import { Id } from "./_generated/dataModel";
@@ -83,11 +83,7 @@ export const getFriendsLeaderboard = query({
         const isSelf = String(participantId) === String(user._id);
         const shares = sharingOf(participant);
 
-        const activeChallenge = await ctx.db
-          .query("challenges")
-          .withIndex("by_user", (q) => q.eq("userId", participantId))
-          .filter((q) => q.eq(q.field("status"), "active"))
-          .unique();
+        const activeChallenge = await activeChallengeOf(ctx, participantId);
         // Between challenges, the last one's visibility still stands.
         const currentChallenge =
           activeChallenge ??

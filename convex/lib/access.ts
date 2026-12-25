@@ -38,6 +38,27 @@ export async function ownChallenge(
   return challenge?.userId === user._id ? challenge : null;
 }
 
+/**
+ * The active challenge someone is on: the one linked to their account, or the
+ * newest if none is. There can be more than one active, and this must never
+ * throw for that: friends' screens and everyone's reminders read it.
+ */
+export async function activeChallengeOf(
+  ctx: QueryCtx | MutationCtx,
+  userId: Id<"users">,
+): Promise<Doc<"challenges"> | null> {
+  const linkedId = (await ctx.db.get(userId))?.currentChallengeId;
+  const linked = linkedId && (await ctx.db.get(linkedId));
+  if (linked && linked.userId === userId && linked.status === "active") return linked;
+
+  return await ctx.db
+    .query("challenges")
+    .withIndex("by_user", (q) => q.eq("userId", userId))
+    .order("desc")
+    .filter((q) => q.eq(q.field("status"), "active"))
+    .first();
+}
+
 /** The caller and their challenge. Throws unless both are theirs. */
 export async function requireOwnChallenge(
   ctx: QueryCtx | MutationCtx,

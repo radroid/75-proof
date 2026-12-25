@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { query, type QueryCtx } from "./_generated/server";
-import { activityForFriends, sharingOf } from "./lib/access";
+import { activeChallengeOf, activityForFriends, sharingOf } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
 import { nameForOthers } from "./lib/displayName";
 import { Doc, Id } from "./_generated/dataModel";
@@ -139,11 +139,7 @@ export const getFriendProgress = query({
           const friend = await ctx.db.get(friendId);
           if (!friend) return null;
 
-          const activeChallenge = await ctx.db
-            .query("challenges")
-            .withIndex("by_user", (q) => q.eq("userId", friendId))
-            .filter((q) => q.eq(q.field("status"), "active"))
-            .unique();
+          const activeChallenge = await activeChallengeOf(ctx, friendId);
 
           if (!activeChallenge || activeChallenge.visibility === "private") {
             return null;
@@ -258,11 +254,7 @@ async function finishedDays(
   const all = new Set<string>();
   const live = new Set<string>();
 
-  const activeChallenge = await ctx.db
-    .query("challenges")
-    .withIndex("by_user", (q) => q.eq("userId", userId))
-    .filter((q) => q.eq(q.field("status"), "active"))
-    .unique();
+  const activeChallenge = await activeChallengeOf(ctx, userId);
   if (!activeChallenge) return { all, live };
 
   const habitDefs = await ctx.db

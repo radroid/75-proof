@@ -1,5 +1,5 @@
 import { query } from "./_generated/server";
-import { dailyLogOn, sharingOf } from "./lib/access";
+import { activeChallengeOf, dailyLogOn, sharingOf } from "./lib/access";
 import { getAuthenticatedUserOrNull } from "./lib/auth";
 import { nameForOthers } from "./lib/displayName";
 import { Id } from "./_generated/dataModel";
@@ -97,11 +97,7 @@ export const getTodayPulse = query({
     let totalFriendsWithChallenge = 0;
     let friendsCompleteToday = 0;
 
-    const ownChallenge = await ctx.db
-      .query("challenges")
-      .withIndex("by_user", (q) => q.eq("userId", user._id))
-      .filter((q) => q.eq(q.field("status"), "active"))
-      .unique();
+    const ownChallenge = await activeChallengeOf(ctx, user._id);
 
     let youCompleteToday: boolean | null = null;
     if (ownChallenge) {
@@ -147,11 +143,7 @@ export const getTodayPulse = query({
       const friend = await ctx.db.get(friendId);
       if (!friend) continue;
 
-      const activeChallenge = await ctx.db
-        .query("challenges")
-        .withIndex("by_user", (q) => q.eq("userId", friendId))
-        .filter((q) => q.eq(q.field("status"), "active"))
-        .unique();
+      const activeChallenge = await activeChallengeOf(ctx, friendId);
 
       if (!activeChallenge || activeChallenge.visibility === "private") {
         continue;
