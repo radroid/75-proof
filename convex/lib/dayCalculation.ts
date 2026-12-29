@@ -9,6 +9,19 @@ export function getTodayInTimezone(tz: string): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
 }
 
+/**
+ * Today's date for someone else, from the timezone saved in their preferences.
+ * Falls back to UTC when that isn't a timezone, so one bad row can't break
+ * their friends' screens.
+ */
+export function getTodayFor(user: { preferences: { timezone: string } }): string {
+  try {
+    return getTodayInTimezone(user.preferences.timezone);
+  } catch {
+    return getTodayInTimezone("UTC");
+  }
+}
+
 /** Parse a YYYY-MM-DD string into a UTC-midnight Date. */
 function parseDate(dateStr: string): Date {
   const [y, m, d] = dateStr.split("-").map(Number);
